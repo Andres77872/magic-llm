@@ -106,7 +106,11 @@ class PrivateAsyncHttpClient(AsyncHttpClient):
             raise
         except asyncio.CancelledError:
             raise
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except asyncio.TimeoutError:
+            # The request's own time limit ran out: a different failure from a
+            # broken connection, and one a longer limit or a shorter reply fixes.
+            raise HttpError('Provider request timed out', error_type='timeout') from None
+        except aiohttp.ClientError:
             raise HttpError('Provider transport failed') from None
 
     async def post_json(self, url, **kwargs):
@@ -142,5 +146,7 @@ class PrivateAsyncHttpClient(AsyncHttpClient):
             raise
         except asyncio.CancelledError:
             raise
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except asyncio.TimeoutError:
+            raise HttpError('Provider stream timed out', error_type='timeout') from None
+        except aiohttp.ClientError:
             raise HttpError('Provider stream transport failed') from None

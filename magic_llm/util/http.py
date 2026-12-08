@@ -185,17 +185,20 @@ class AsyncHttpClient:
                     raise HttpError(error_msg, response.status, content)
                 return content
         except aiohttp.ClientError as e:
+            # A read or connect timeout is a ClientError too: keep it told apart
+            # from a broken connection (PROVIDER_TIMEOUT, not PROVIDER_UNAVAILABLE).
+            timed_out = 'timeout' if isinstance(e, asyncio.TimeoutError) else None
             if max_response_bytes is not None:
-                raise HttpError('Controlled HTTP transport failed') from e
+                raise HttpError('Controlled HTTP transport failed', error_type=timed_out) from e
             logger.error("Provider HTTP transport failed")
-            raise HttpError(f"Provider HTTP transport failed ({type(e).__name__})") from None
+            raise HttpError(f"Provider HTTP transport failed ({type(e).__name__})", error_type=timed_out) from None
         except asyncio.TimeoutError as e:
             if max_response_bytes is not None:
-                raise HttpError('Controlled HTTP request timed out') from e
+                raise HttpError('Controlled HTTP request timed out', error_type='timeout') from e
             # aiohttp raises a bare asyncio.TimeoutError (not a ClientError) when
             # the total timeout elapses; normalize it so callers only see HttpError.
             logger.error("Provider request timed out")
-            raise HttpError(f"Request timed out after {timeout.total}s") from e
+            raise HttpError(f"Request timed out after {timeout.total}s", error_type='timeout') from e
 
     async def post_json(self, url: str, **kwargs) -> Any:
         """
@@ -309,7 +312,8 @@ class AsyncHttpClient:
                     yield buffer
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.error("Provider streaming transport failed")
-            raise HttpError(f"Provider streaming transport failed ({type(e).__name__})") from None
+            raise HttpError(f"Provider streaming transport failed ({type(e).__name__})",
+                            error_type='timeout' if isinstance(e, asyncio.TimeoutError) else None) from None
 
     async def post_stream(self, url: str, **kwargs) -> AsyncGenerator[bytes, None]:
         """

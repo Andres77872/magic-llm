@@ -87,3 +87,25 @@ class TestHttpErrorClassification:
         assert detail["error_type"] == "overloaded_error"
         assert detail["code"] == "PROVIDER_UNAVAILABLE"
 
+
+
+def test_timeouts_and_the_callers_own_limits_keep_their_own_safe_codes():
+    """A host must be able to tell "ran out of time" and "over your budget" from "try again later"."""
+    from magic_llm.exception.ChatException import ChatException, RequestValidationError
+    from magic_llm.util.provider_errors import MESSAGES, failure_code, provider_error_detail
+
+    assert failure_code(None, error_type='timeout') == failure_code(504) == failure_code(408) == 'PROVIDER_TIMEOUT'
+    assert failure_code(500) == failure_code(None) == 'PROVIDER_UNAVAILABLE'
+    timed_out = HttpError('Provider stream timed out', error_type='timeout')
+    assert timed_out.code == 'PROVIDER_TIMEOUT'
+    assert provider_error_detail(timed_out) == {'code': 'PROVIDER_TIMEOUT', 'message': MESSAGES['PROVIDER_TIMEOUT'],
+                                               'type': 'provider_error', 'error_type': 'timeout'}
+    for code in ('EXECUTION_INPUT_LIMIT_EXCEEDED', 'EXECUTION_MESSAGE_LIMIT_EXCEEDED'):
+        rejected = RequestValidationError(ChatException('Execution request is outside its limits', error_code=code))
+        wrapped = RuntimeError('graph failed')
+        wrapped.__cause__ = rejected
+        assert provider_error_detail(rejected)['code'] == provider_error_detail(wrapped)['code'] == code
+        assert provider_error_detail(rejected)['message'] == MESSAGES[code]
+    # A limit that is the host's own programming error stays unclassified.
+    internal = RequestValidationError(ChatException('x', error_code='EXECUTION_OVERRIDE_FORBIDDEN'))
+    assert provider_error_detail(internal)['code'] == 'PROVIDER_UNAVAILABLE'

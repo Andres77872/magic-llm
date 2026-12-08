@@ -56,8 +56,18 @@ MESSAGES = {
     'PROVIDER_RATE_LIMITED': 'The provider rate limit was reached.',
     'PROVIDER_QUOTA_EXCEEDED': 'The provider account has insufficient quota or balance.',
     'PROVIDER_CONTEXT_EXCEEDED': 'The request is larger than the model accepts.',
+    'PROVIDER_TIMEOUT': 'The model did not finish within the time limit of this request.',
     'PROVIDER_UNAVAILABLE': 'The provider request failed. Try again later.',
+    # The caller's own limits (private_limits), refused before any provider
+    # call. They name which limit was passed, never the request's content, so a
+    # host can tell its user what to change instead of "try again later".
+    'EXECUTION_INPUT_LIMIT_EXCEEDED': 'The request is larger than the input budget set for this model.',
+    'EXECUTION_MESSAGE_LIMIT_EXCEEDED': 'The request has more messages than the limit set for this model.',
 }
+
+#: Statuses and the typed error kind that say the model ran out of time. The
+#: same request may finish with a longer time limit or a shorter reply.
+_TIMEOUT_STATUSES = frozenset({408, 504})
 
 _MAX_BODY = 65536
 
@@ -160,6 +170,8 @@ def failure_code(status, provider_code=None, error_type=None, context_overflow=F
         return 'PROVIDER_PERMISSION_DENIED'
     if status == 429:
         return 'PROVIDER_RATE_LIMITED'
+    if status in _TIMEOUT_STATUSES or error_type == 'timeout':
+        return 'PROVIDER_TIMEOUT'
     return 'PROVIDER_UNAVAILABLE'
 
 def failure_message(error):
