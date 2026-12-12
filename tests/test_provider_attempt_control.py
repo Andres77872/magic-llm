@@ -232,19 +232,16 @@ async def test_full_native_loop_never_executes_abandoned_call_when_controlled(co
     loop = AsyncAgentLoop(SimpleNamespace(llm=provider), tools=[send],
         builtin_todo_tools=False, budget=AgentBudget(max_iterations=4),
         provider_attempt_control=control)
+    # With or without control, a stream that already emitted tool calls is
+    # never restarted, so no call from the abandoned attempt can run.
+    with pytest.raises(ProviderStreamInterrupted):
+        await collect(loop.stream('test'))
+    assert executed == []
+    assert len(provider.calls) == 1
     if controlled:
-        with pytest.raises(ProviderStreamInterrupted):
-            await collect(loop.stream('test'))
-        assert executed == []
-        assert len(provider.calls) == 1
         assert len(control.outcomes) == 1
         assert control.outcomes[0][1].status == 'failed'
         assert control.outcomes[0][1].semantic_output
-    else:
-        await collect(loop.stream('test'))
-        # Explicit legacy control: this patch does not change disabled behavior.
-        assert executed == ['abandoned']
-        assert len(provider.calls) == 3
 
 
 @pytest.mark.parametrize('semantic', [

@@ -104,13 +104,12 @@ class TestResultNormalizerSuccessCases:
         assert "None" in result.summary
 
 
-class TestResultNormalizerTruncation:
-    """Tests for summary truncation at MAX_SUMMARY_LENGTH."""
+class TestResultNormalizerKeepsTheWholeOutput:
+    """The summary is the whole output: the tool executor's limit bounds what the model reads."""
 
-    def test_truncate_long_output(self):
-        """Output exceeding MAX_SUMMARY_LENGTH is truncated."""
+    def test_a_long_output_is_whole(self):
         manifest = _make_manifest()
-        long_text = "x" * 6000  # Exceeds MAX_SUMMARY_LENGTH (5000)
+        long_text = "x" * 60000
 
         result = ResultNormalizer.normalize(
             raw_output=long_text,
@@ -118,23 +117,7 @@ class TestResultNormalizerTruncation:
             task_id="long123",
         )
 
-        # MAX_SUMMARY_LENGTH = 5000, plus truncation marker
-        assert len(result.summary) <= 5050
-        assert "[output truncated" in result.summary
-
-    def test_output_within_limit_not_truncated(self):
-        """Output within MAX_SUMMARY_LENGTH is not truncated."""
-        manifest = _make_manifest()
-        short_text = "x" * 100
-
-        result = ResultNormalizer.normalize(
-            raw_output=short_text,
-            manifest=manifest,
-            task_id="short123",
-        )
-
-        assert result.summary == short_text
-        assert "[output truncated" not in result.summary
+        assert result.summary == long_text
 
 
 class TestResultNormalizerErrorCases:

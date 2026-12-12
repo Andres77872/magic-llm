@@ -18,13 +18,15 @@ from urllib.parse import urlparse
 from magic_llm.engine.base_chat import BaseChat
 from magic_llm.engine._usage_factory import usage_from_google_usage
 from magic_llm.engine.tooling import map_request_tools
+from magic_llm.exception.ChatException import ProviderProtocolError, RequestOptionsError
 from magic_llm.model import ModelChat, ModelChatResponse
 from magic_llm.model.ModelAudio import AudioSpeechRequest
 from magic_llm.model.ModelChatStream import ChatCompletionModel
+from magic_llm.output_controls import OUTPUT_CONTROL_OPTIONS, gemini_text_response_format, pop_output_controls
 from magic_llm.util.http import AsyncHttpClient, HttpClient
 from magic_llm.util.response_mapping import (
     GOOGLE_FINISH_REASON_MAP,
-    map_finish_reason,
+    finish_reason_pair,
     build_response,
     build_stream_chunk,
     build_tool_call,
@@ -32,6 +34,9 @@ from magic_llm.util.response_mapping import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Roles sent as ``systemInstruction``.
+SYSTEM_ROLES = frozenset({'system', 'developer'})
 
 
 def _dump_payload(provider: "EngineGoogle", data: dict) -> str:
@@ -87,21 +92,62 @@ def _dump_payload_full(provider: "EngineGoogle", data: dict) -> str:
 
 
 
+#: Google's documented ``thoughtSignature`` for a function call Gemini did not
+#: produce (history from another model, or a caller that kept no signature).
+#: Gemini 3 answers HTTP 400 to a function call of the current turn sent
+#: without a signature; this value takes its place
+#: (https://ai.google.dev/gemini-api/docs/thought-signatures).
+SKIP_THOUGHT_SIGNATURE_VALIDATION = 'context_engineering_is_the_way_to_go'
+
+
+def _extra_content(part: dict) -> dict | None:
+    """A function call part's signature as the call's ``extra_content`` (Google's OpenAI-compatible shape)."""
+    signature = part.get('thoughtSignature')
+    if isinstance(signature, str) and signature:
+        return {'google': {'thought_signature': signature}}
+    return None
+
+
+def _wire_signature(call: dict) -> str | None:
+    """The signature a caller sent back on a tool call: ``extra_content.google.thought_signature``."""
+    extra = call.get('extra_content')
+    google = extra.get('google') if isinstance(extra, dict) else None
+    signature = google.get('thought_signature') if isinstance(google, dict) else None
+    return signature if isinstance(signature, str) and signature else None
+
+
 def _canonical_call_parts(message: dict) -> list[dict]:
+    """The functionCall parts of an assistant message's tool calls.
+
+    Per call: the native part kept in process (``provider_metadata``), else a
+    part built from the call with the signature it came back with
+    (``extra_content``). Gemini signs the first function call of each model
+    step (parallel calls after it carry none), so when no call of the message
+    is signed the first gets ``SKIP_THOUGHT_SIGNATURE_VALIDATION``.
+    """
     parts = []
+    signed = False
     for call in message.get('tool_calls') or []:
         metadata = call.get('provider_metadata') or {}
         native = metadata.get('gemini_part')
         if native is not None:
             part = copy.deepcopy(native)
             part['functionCall'].setdefault('id', call['id'])
+            # The part Gemini sent, as sent: it is the model's own step.
+            signed = True
         else:
             function = call['function']
             arguments = function.get('arguments', '{}')
             if isinstance(arguments, str):
                 arguments = json.loads(arguments or '{}')
             part = {'functionCall': {'id': call['id'], 'name': function['name'], 'args': arguments}}
+            signature = _wire_signature(call)
+            if signature is not None:
+                part['thoughtSignature'] = signature
+                signed = True
         parts.append(part)
+    if parts and not signed:
+        parts[0]['thoughtSignature'] = SKIP_THOUGHT_SIGNATURE_VALIDATION
     return parts
 
 
@@ -183,7 +229,7 @@ class EngineGoogle(BaseChat):
         # fields intact instead of maintaining a brittle generation allowlist.
         for source in (self.kwargs, overrides):
             options.update({self._OPTION_ALIASES.get(k, k): v for k, v in source.items()
-                            if k not in {'base_url', 'timeout', 'tools', 'tool_choice'}})
+                            if k not in {'base_url', 'timeout', 'tools', 'tool_choice'} | OUTPUT_CONTROL_OPTIONS})
         options = {k: v for k, v in options.items() if v is not None}
         # The shared schema is not a per-model capability list. Hosted Gemma
         # rejects penalties but keeps sampling controls, while recent Gemini
@@ -199,6 +245,63 @@ class EngineGoogle(BaseChat):
             options['stopSequences'] = [options['stopSequences']]
         request['generationConfig'] = options
         return request
+
+    #: Native ``generationConfig`` fields that already ask for a JSON schema.
+    _NATIVE_SCHEMA_FIELDS = ('responseMimeType', 'responseSchema', 'responseJsonSchema')
+
+    @classmethod
+    def _apply_output_controls(cls, data: dict, structured_output, reasoning_config) -> None:
+        """Map the provider-neutral controls to ``generationConfig``.
+
+        Structured output → ``responseFormat.text`` (``APPLICATION_JSON`` and
+        the schema). Effort → ``thinkingConfig.thinkingLevel`` (the enum is
+        upper case); a token budget → ``thinkingConfig.thinkingBudget``. The
+        reasoning control replaces native level and budget values and keeps
+        the other ``thinkingConfig`` fields, such as ``includeThoughts``.
+        """
+        config = data.setdefault('generationConfig', {})
+        if structured_output is not None:
+            response_format = dict(config.get('responseFormat') or {})
+            native = [name for name in cls._NATIVE_SCHEMA_FIELDS if name in config]
+            if native or 'text' in response_format:
+                raise RequestOptionsError(
+                    'structured_output cannot be combined with '
+                    + ', '.join(native or ['responseFormat.text']))
+            response_format['text'] = gemini_text_response_format(structured_output)
+            config['responseFormat'] = response_format
+        if reasoning_config is not None:
+            thinking = {k: v for k, v in (config.get('thinkingConfig') or {}).items()
+                        if k not in {'thinkingLevel', 'thinkingBudget'}}
+            if reasoning_config.effort is not None:
+                thinking['thinkingLevel'] = reasoning_config.effort.upper()
+            if reasoning_config.budget_tokens is not None:
+                thinking['thinkingBudget'] = reasoning_config.budget_tokens
+            config['thinkingConfig'] = thinking
+
+    @staticmethod
+    def _candidate_or_block(payload: dict) -> tuple[dict | None, str | None]:
+        """The first candidate, or the prompt's block reason when there is none.
+
+        A blocked prompt comes back with no candidates and
+        ``promptFeedback.blockReason`` set. No candidates and no reason is
+        not a documented response.
+        """
+        candidates = payload.get('candidates') or []
+        if candidates:
+            return candidates[0], None
+        block_reason = (payload.get('promptFeedback') or {}).get('blockReason')
+        if block_reason:
+            return None, block_reason
+        raise ProviderProtocolError('Gemini response has no candidates and no prompt block reason')
+
+    @staticmethod
+    def _split_parts(parts: list[dict]) -> tuple[list[str], list[str]]:
+        """Answer text and thought text of a candidate's parts, in order."""
+        texts, thoughts = [], []
+        for part in parts:
+            if 'text' in part:
+                (thoughts if part.get('thought') else texts).append(part['text'])
+        return texts, thoughts
 
     def _unsupported_sampling_fields(self) -> set[str]:
         penalties = {'presencePenalty', 'frequencyPenalty'}
@@ -238,6 +341,9 @@ class EngineGoogle(BaseChat):
         MAX_BYTES = 5 * 1024 * 1024  # hard cap per image
         TIMEOUT = 5  # seconds
 
+        # Checked first, so an invalid control fails before any download.
+        structured_output, reasoning_config = pop_output_controls(kwargs, self.kwargs)
+
         # ------------------------- Headers -------------------------------- #
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -250,13 +356,16 @@ class EngineGoogle(BaseChat):
 
         preambles = []
         for message in messages:
-            if message.get("role") == "system":
+            # Gemini has no system turn inside ``contents``: every system
+            # message, wherever it is, and ``developer`` (the newer name of
+            # the same role) goes to ``systemInstruction``, in order.
+            if message.get("role") in SYSTEM_ROLES:
                 content = message.get("content")
                 if isinstance(content, str):
                     preambles.append(content)
                 elif isinstance(content, list):
                     preambles.extend(part["text"] for part in content if isinstance(part, dict) and "text" in part)
-        messages = [message for message in messages if message.get("role") != "system"]
+        messages = [message for message in messages if message.get("role") not in SYSTEM_ROLES]
         preamble = "\n\n".join(preambles)
 
         # ------------------ Sync helpers ---------------------------------- #
@@ -313,7 +422,8 @@ class EngineGoogle(BaseChat):
         with HttpClient() as client:
             api_contents: list[dict] = []
             for msg in messages:
-                raw = msg["content"]
+                # ``content`` may be left out of an assistant message that calls tools.
+                raw = msg.get("content")
 
                 if isinstance(raw, str):
                     parts = [{"text": raw}]
@@ -351,6 +461,7 @@ class EngineGoogle(BaseChat):
             "contents": api_contents,
             **self._prepare_request_options(kwargs),
         }
+        self._apply_output_controls(data, structured_output, reasoning_config)
         if preamble:
             data["systemInstruction"] = {"parts": [{"text": preamble}]}
 
@@ -388,6 +499,9 @@ class EngineGoogle(BaseChat):
         MAX_BYTES = 5 * 1024 * 1024  # hard cap per image
         TIMEOUT = 5  # seconds
 
+        # Checked first, so an invalid control fails before any download.
+        structured_output, reasoning_config = pop_output_controls(kwargs, self.kwargs)
+
         # ------------------------- Headers -------------------------------- #
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -400,13 +514,16 @@ class EngineGoogle(BaseChat):
 
         preambles = []
         for message in messages:
-            if message.get("role") == "system":
+            # Gemini has no system turn inside ``contents``: every system
+            # message, wherever it is, and ``developer`` (the newer name of
+            # the same role) goes to ``systemInstruction``, in order.
+            if message.get("role") in SYSTEM_ROLES:
                 content = message.get("content")
                 if isinstance(content, str):
                     preambles.append(content)
                 elif isinstance(content, list):
                     preambles.extend(part["text"] for part in content if isinstance(part, dict) and "text" in part)
-        messages = [message for message in messages if message.get("role") != "system"]
+        messages = [message for message in messages if message.get("role") not in SYSTEM_ROLES]
         preamble = "\n\n".join(preambles)
 
         # ------------------ Async helpers --------------------------------- #
@@ -463,7 +580,8 @@ class EngineGoogle(BaseChat):
         async with AsyncHttpClient() as client:
             api_contents: list[dict] = []
             for msg in messages:
-                raw = msg["content"]
+                # ``content`` may be left out of an assistant message that calls tools.
+                raw = msg.get("content")
 
                 if isinstance(raw, str):
                     parts = [{"text": raw}]
@@ -502,6 +620,7 @@ class EngineGoogle(BaseChat):
             "contents": api_contents,
             **self._prepare_request_options(kwargs),
         }
+        self._apply_output_controls(data, structured_output, reasoning_config)
         if preamble:
             data["systemInstruction"] = {"parts": [{"text": preamble}]}
 
@@ -573,28 +692,36 @@ class EngineGoogle(BaseChat):
 
         Args:
             raw: Raw chunk string from Gemini stream
-            context: Optional context dict (not used for Gemini)
+            context: Optional dict shared by the chunks of one stream; it
+                records whether a function call has been seen.
 
         Returns:
             ChatCompletionModel
         """
-        return self.prepare_stream_response(raw)
+        return self.prepare_stream_response(raw, context)
 
     def process_generate(self, gemini_response: dict) -> ModelChatResponse:
         """Convert Gemini API response to ModelChatResponse format"""
 
-        # Extract content and tool calls from parts
-        content_parts = []
+        response_id = gemini_response.get('responseId', f"gemini_{int(time.time() * 1000)}")
+        usage = usage_from_google_usage(
+            gemini_response.get('usageMetadata') or {},
+            provider_request_id=response_id,
+        )
+        candidate, block_reason = self._candidate_or_block(gemini_response)
+        if candidate is None:
+            response = build_response(id=response_id, model=gemini_response.get('modelVersion', 'gemini'),
+                                      content=None, finish_reason='content_filter', usage=usage)
+            response.provider_extra = {'prompt_block_reason': block_reason}
+            return response
+
+        # A candidate stopped by a safety filter can have no content at all.
+        parts = (candidate.get('content') or {}).get('parts') or []
+        content_parts, thought_parts = self._split_parts(parts)
         tool_calls = None
 
-        candidate = gemini_response['candidates'][0]
-        parts = candidate['content']['parts']
-
         for part in parts:
-            if 'text' in part:
-                # Text content
-                content_parts.append(part['text'])
-            elif 'functionCall' in part:
+            if 'functionCall' in part:
                 # Function/tool call
                 func_call = part['functionCall']
 
@@ -619,25 +746,14 @@ class EngineGoogle(BaseChat):
                     arguments=json.dumps(func_call.get('args', {}))
                 )
                 tool_call.provider_metadata = {"gemini_part": copy.deepcopy(part)}
+                tool_call.extra_content = _extra_content(part)
                 tool_calls.append(tool_call)
 
         # Combine text parts if any
         content = ''.join(content_parts) if content_parts else None
 
-        # Map Gemini finish reasons to OpenAI format using shared mapping
-        finish_reason = map_finish_reason(
-            candidate.get('finishReason', 'STOP'),
-            GOOGLE_FINISH_REASON_MAP,
-            default=candidate.get('finishReason')
-        )
-
-        # Create usage model
-        usage_metadata = gemini_response['usageMetadata']
-        response_id = gemini_response.get('responseId', f"gemini_{int(time.time() * 1000)}")
-        usage = usage_from_google_usage(
-            usage_metadata,
-            provider_request_id=response_id,
-        )
+        finish_reason, native_finish_reason = self._finish_reason(
+            candidate.get('finishReason', 'STOP'), bool(tool_calls))
 
         # Keep complete opaque native parts for exact continuation replay.
         response = build_response(
@@ -647,9 +763,11 @@ class EngineGoogle(BaseChat):
             finish_reason=finish_reason,
             tool_calls=tool_calls,
             usage=usage,
-            logprobs=candidate.get('avgLogprobs')
+            reasoning_content=''.join(thought_parts) or None,
+            logprobs=candidate.get('avgLogprobs'),
+            native_finish_reason=native_finish_reason,
         )
-        response.gemini_parts = copy.deepcopy(parts)
+        response.gemini_parts = copy.deepcopy(parts) if parts else None
         return response
 
     @BaseChat.async_intercept_generate
@@ -672,24 +790,46 @@ class EngineGoogle(BaseChat):
                                         timeout=kwargs.get('timeout', self.timeout))
             return self.process_generate(response)
 
-    def prepare_stream_response(self, chunk):
+    @staticmethod
+    def _finish_reason(native, called_functions: bool):
+        """``(finish_reason, native_finish_reason)`` for a candidate.
+
+        Gemini finishes a candidate that calls functions with ``STOP``
+        (https://aistudio.google.com/api-reference/generate-content,
+        FinishReason has no value for it); it is reported as ``tool_calls``.
+        """
+        finish_reason, native = finish_reason_pair(native, GOOGLE_FINISH_REASON_MAP)
+        if called_functions and finish_reason == 'stop' and native == 'STOP':
+            finish_reason = 'tool_calls'
+        return finish_reason, native
+
+    def prepare_stream_response(self, chunk, context: Optional[Dict] = None):
+        """One stream chunk. *context* is shared by the chunks of one stream."""
+        context = {} if context is None else context
         payload = json.loads(chunk.strip()[5:].strip())
-        usage = usage_from_google_usage(
-            payload['usageMetadata'],
-            provider_request_id=payload.get('responseId'),
-        )
+        # usageMetadata is optional on a chunk; without it the chunk reports
+        # no usage rather than zeros.
+        usage = None
+        if payload.get('usageMetadata') is not None:
+            usage = usage_from_google_usage(
+                payload['usageMetadata'],
+                provider_request_id=payload.get('responseId'),
+            )
 
-        candidate = payload['candidates'][0]
-        parts = candidate['content']['parts']
+        candidate, block_reason = self._candidate_or_block(payload)
+        if candidate is None:
+            response = build_stream_chunk(id=payload.get('responseId') or '1', model=self.model, content='',
+                                          role='assistant', finish_reason='content_filter', usage=usage)
+            response.extras = {'prompt_block_reason': block_reason}
+            return response
+        parts = (candidate.get('content') or {}).get('parts') or []
 
-        # Extract text and tool calls from all parts
-        content = None
+        # Extract text, thoughts and tool calls from all parts
+        texts, thoughts = self._split_parts(parts)
         tool_calls = None
 
         for part in parts:
-            if 'text' in part:
-                content = part['text']
-            elif 'functionCall' in part:
+            if 'functionCall' in part:
                 # AI Studio: full functionCall arrives atomically (no partial args)
                 func_call = part['functionCall']
                 func_name = func_call.get('name')
@@ -707,22 +847,32 @@ class EngineGoogle(BaseChat):
                     arguments=json.dumps(func_call.get('args', {}))
                 )
                 tool_call.provider_metadata = {"gemini_part": copy.deepcopy(part)}
+                tool_call.extra_content = _extra_content(part)
                 tool_calls.append(tool_call)
+
+        # The function call and the finish reason can arrive in different chunks.
+        context['called_functions'] = context.get('called_functions', False) or bool(tool_calls)
+        finish_reason, native_finish_reason = self._finish_reason(
+            candidate.get('finishReason'), context['called_functions'])
 
         response = build_stream_chunk(
             id='1',
             model=self.model,
-            content=content or '',
+            content=''.join(texts),
             role='assistant',
+            finish_reason=finish_reason,
             tool_calls=tool_calls,
-            usage=usage
+            usage=usage,
+            reasoning_content=''.join(thoughts) or None,
+            native_finish_reason=native_finish_reason,
         )
-        response.gemini_parts = copy.deepcopy(parts)
+        response.gemini_parts = copy.deepcopy(parts) if parts else None
         return response
 
     @BaseChat.sync_intercept_stream_generate
     def stream_generate(self, chat: ModelChat, **kwargs):
         json_data, headers, data = self.prepare_data_sync(chat, **kwargs)
+        context: dict = {}
 
         with HttpClient() as client:
             for chunk in client.stream_request("POST",
@@ -731,11 +881,12 @@ class EngineGoogle(BaseChat):
                                                headers=headers,
                                                timeout=kwargs.get('timeout', self.timeout)):
                 if chunk.strip():
-                    yield self.prepare_stream_response(chunk)
+                    yield self.prepare_stream_response(chunk, context)
 
     @BaseChat.async_intercept_stream_generate
     async def async_stream_generate(self, chat: ModelChat, **kwargs):
         json_data, headers, _ = await self.prepare_data(chat, **kwargs)
+        context: dict = {}
 
         async with AsyncHttpClient() as client:
             async for chunk in client.post_stream(self.url_stream,
@@ -743,7 +894,7 @@ class EngineGoogle(BaseChat):
                                                   headers=headers,
                                                   timeout=kwargs.get('timeout', self.timeout)):
                 if chunk.strip():
-                    yield self.prepare_stream_response(chunk)
+                    yield self.prepare_stream_response(chunk, context)
 
     def _pcm_to_wav_bytes(self, pcm_data: bytes, channels: int = 1, rate: int = 24000, sample_width: int = 2) -> bytes:
         """Convert PCM data to WAV format and return as bytes."""

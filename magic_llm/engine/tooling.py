@@ -43,6 +43,7 @@ class StreamIterationSummary:
     responses_output: list[dict[str, Any]] | None = None
     gemini_parts: list[dict[str, Any]] | None = None
     content: str = ""
+    reasoning_content: str = ""
     tool_calls: list[Any] = field(default_factory=list)
     finish_reason: str | None = None
     last_chunk: Any | None = None
@@ -55,6 +56,17 @@ class AnthropicStreamState:
     finish_reason: str | None = None
     idx: str | None = None
     usage: Any | None = None
+    # Finished thinking, redacted_thinking and text blocks since the last
+    # tool_use, rebuilt from their deltas, for replay with the next tool call.
+    pending_blocks: list[dict[str, Any]] = field(default_factory=list)
+    # Whether this message has had a thinking or redacted_thinking block yet.
+    thinking_seen: bool = False
+    # The provider's own stop_reason, and whether ``message_stop`` arrived.
+    native_finish_reason: str | None = None
+    stopped: bool = False
+    # The stream's usage as reported: message_start's, updated by each
+    # message_delta (whose counts are cumulative).
+    raw_usage: dict[str, Any] = field(default_factory=dict)
 
 
 def _is_pydantic_model(obj: Any) -> bool:
@@ -501,6 +513,7 @@ def extract_tool_calls(response: Any) -> list[Any]:
                 arguments=arguments,
                 arguments_error=arguments_error,
                 provider_metadata=copy.deepcopy(getattr(tc, "provider_metadata", None) if not isinstance(tc, dict) else tc.get("provider_metadata")),
+                extra_content=copy.deepcopy(getattr(tc, "extra_content", None) if not isinstance(tc, dict) else tc.get("extra_content")),
             )
         )
     return result
@@ -680,6 +693,8 @@ def accumulate_stream_chunk(summary: StreamIterationSummary, chunk: Any) -> Stre
         summary.finish_reason = choice.finish_reason
     if delta and getattr(delta, "content", None):
         summary.content += delta.content
+    if delta and getattr(delta, "reasoning_content", None):
+        summary.reasoning_content += delta.reasoning_content
     if delta and getattr(delta, "tool_calls", None):
         _merge_stream_tool_calls(summary.tool_calls, delta.tool_calls)
     return summary
@@ -708,6 +723,9 @@ def _merge_stream_tool_calls(accumulated: list[dict[str, Any]], tool_calls: list
         metadata = getattr(tc, "provider_metadata", None)
         if metadata is not None:
             entry["provider_metadata"] = copy.deepcopy(metadata)
+        extra_content = getattr(tc, "extra_content", None)
+        if extra_content is not None:
+            entry["extra_content"] = copy.deepcopy(extra_content)
         function = getattr(tc, "function", None)
         if function:
             entry.setdefault("function", {})
@@ -738,6 +756,7 @@ def stream_summary_tool_calls(summary: StreamIterationSummary) -> list[Any]:
                 arguments=arguments,
                 arguments_error=arguments_error,
                 provider_metadata=copy.deepcopy(entry.get("provider_metadata")),
+                extra_content=copy.deepcopy(entry.get("extra_content")),
             )
         )
     return calls

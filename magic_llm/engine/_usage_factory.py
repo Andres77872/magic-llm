@@ -95,6 +95,20 @@ def _is_safe_scalar(value: Any) -> bool:
     return isinstance(value, (str, int, float, bool))
 
 
+def total_tokens_as_reported(total_tokens: Any, prompt: int, completion: int) -> tuple[int, str | None]:
+    """``(total_tokens, total_tokens_source)`` for one usage report.
+
+    A total the provider reported is kept exactly as reported, never
+    recomputed (``'provider'``). Only when the provider reported no total
+    is it ``prompt + completion`` (``'derived'``). No counts at all: ``(0, None)``.
+    """
+    if total_tokens is not None:
+        return _to_int(total_tokens), 'provider'
+    if prompt or completion:
+        return prompt + completion, 'derived'
+    return 0, None
+
+
 def build_usage_model(
     *,
     prompt_tokens: Any = 0,
@@ -113,17 +127,17 @@ def build_usage_model(
     provider_extra: Mapping[str, Any] | None = None,
     attempt_index: int | None = None,
     attempt_status: str | None = None,
+    provider_usage: Mapping[str, Any] | None = None,
 ) -> UsageModel:
     prompt = _to_int(prompt_tokens)
     completion = _to_int(completion_tokens)
-    total = _to_int(total_tokens, default=0)
-    if total == 0 and (prompt or completion):
-        total = prompt + completion
+    total, total_source = total_tokens_as_reported(total_tokens, prompt, completion)
 
     return UsageModel(
         prompt_tokens=prompt,
         completion_tokens=completion,
         total_tokens=total,
+        total_tokens_source=total_source,
         prompt_tokens_details=PromptTokensDetailsModel(
             cached_tokens=_to_int(cached_tokens_read),
             audio_tokens=_to_int(prompt_audio_tokens),
@@ -141,6 +155,8 @@ def build_usage_model(
         provider_extra=sanitize_provider_extra(provider_extra),
         attempt_index=attempt_index,
         attempt_status=attempt_status,
+        # An absent or empty usage object is no report.
+        provider_usage=deepcopy(dict(provider_usage)) if provider_usage else None,
     )
 
 
@@ -171,6 +187,7 @@ def usage_from_openai_payload(payload: Mapping[str, Any]) -> UsageModel:
         service_tier=usage.get('service_tier') or payload.get('service_tier'),
         usage_source=usage.get('usage_source', 'provider'),
         provider_extra=provider_extra,
+        provider_usage=usage if isinstance(usage, Mapping) and usage else None,
     )
 
 
@@ -196,6 +213,7 @@ def usage_from_anthropic_usage(
         provider_extra={
             'anthropic_input_tokens': input_tokens,
         },
+        provider_usage=usage_meta,
     )
 
 
@@ -215,6 +233,7 @@ def usage_from_google_usage(
         reasoning_tokens=usage_metadata.get('thoughtsTokenCount', 0),
         provider_request_id=provider_request_id,
         provider_extra=provider_extra,
+        provider_usage=usage_metadata,
     )
 
 
@@ -230,8 +249,10 @@ def usage_from_cohere_meta(
         prompt_tokens=tokens.get('input_tokens', 0),
         completion_tokens=tokens.get('output_tokens', 0),
         total_tokens=tokens.get('total_tokens'),
+        cached_tokens_read=meta.get('cached_tokens', 0),
         provider_request_id=provider_request_id,
         provider_extra={'cohere_usage_basis': basis},
+        provider_usage=meta,
     )
 
 
@@ -254,6 +275,7 @@ def usage_from_bedrock_invocation_metrics(
         total_tokens=metrics.get('totalTokenCount'),
         provider_request_id=provider_request_id,
         provider_extra=provider_extra,
+        provider_usage=metrics,
     )
 
 
@@ -310,7 +332,10 @@ def usage_attempt_dict(
         'usage_source': usage.usage_source or 'provider',
         'prompt_tokens': _to_int(usage.prompt_tokens),
         'completion_tokens': _to_int(usage.completion_tokens),
-        'total_tokens': _to_int(usage.total_tokens) or _to_int(usage.prompt_tokens) + _to_int(usage.completion_tokens),
+        # The attempt's total as its usage carries it: reported, or derived
+        # only where the provider reported none (``total_tokens_source``).
+        'total_tokens': _to_int(usage.total_tokens),
+        'total_tokens_source': usage.total_tokens_source,
         'cached_tokens_read': _to_int(prompt_details.cached_tokens),
         'cached_tokens_write': _to_int(usage.cached_tokens_write),
         'reasoning_tokens': _to_int(details.reasoning_tokens),

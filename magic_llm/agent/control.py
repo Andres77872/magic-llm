@@ -93,6 +93,8 @@ class AgentLoopCheckpoint(BaseModel):
     todos: list[dict[str, Any]] = Field(repr=False)
     base_system_prompt: Any = Field(default=None, repr=False)
     max_input_tokens: int | None = Field(default=None, ge=0)
+    #: ``ModelChat.max_messages`` of the checkpointed chat.
+    max_messages: int | None = Field(default=None, ge=0)
     chat_extra_args: dict[str, Any] | None = Field(default=None, repr=False)
     requires_context_guard: bool = False
     output_candidate: str | None = Field(default=None, repr=False)

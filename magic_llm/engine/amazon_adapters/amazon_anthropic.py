@@ -8,7 +8,7 @@ from magic_llm.model import ModelChat, ModelChatResponse
 from magic_llm.model.ModelChatStream import ChatCompletionModel
 from magic_llm.util.response_mapping import (
     ANTHROPIC_FINISH_REASON_MAP,
-    map_finish_reason,
+    finish_reason_pair,
     build_response,
     build_stream_chunk,
 )
@@ -39,7 +39,7 @@ class ProviderAmazonAnthropic(AmazonBaseProvider):
         guard_tools_supported('Amazon Bedrock Anthropic', kwargs.get('tools'), kwargs.get('tool_choice'))
         self._validate_vision_support(chat)
         body = json.dumps({
-            "prompt": chat.generic_chat(format='claude'),
+            "prompt": chat.generic_chat(format='claude', messages=chat.get_messages()),
             "max_tokens_to_sample": kwargs.get('max_tokens_to_sample', 1024),
             "temperature": kwargs.get('temperature', 0.5),
             "top_k": kwargs.get('top_k', 250),
@@ -70,11 +70,8 @@ class ProviderAmazonAnthropic(AmazonBaseProvider):
         )
 
         # Map stop_reason to finish_reason
-        finish_reason = map_finish_reason(
-            response.get('stop_reason'),
-            ANTHROPIC_FINISH_REASON_MAP,
-            default='stop'
-        )
+        finish_reason, native_finish_reason = finish_reason_pair(
+            response.get('stop_reason'), ANTHROPIC_FINISH_REASON_MAP)
 
         # Build standardized response
         return build_response(
@@ -82,7 +79,8 @@ class ProviderAmazonAnthropic(AmazonBaseProvider):
             model='anthropic.claude',
             content=response['completion'],
             finish_reason=finish_reason,
-            usage=usage
+            usage=usage,
+            native_finish_reason=native_finish_reason,
         )
 
     def transform_stream_chunk(self, event: dict) -> ChatCompletionModel:
@@ -95,11 +93,13 @@ class ProviderAmazonAnthropic(AmazonBaseProvider):
         Returns:
             A ChatCompletionModel containing the formatted event
         """
-        finish_reason = 'stop' if event.get('stop_reason') else None
+        finish_reason, native_finish_reason = finish_reason_pair(
+            event.get('stop_reason') or None, ANTHROPIC_FINISH_REASON_MAP)
 
         return build_stream_chunk(
             id='1',
             model=self.model,
             content=event['completion'],
-            finish_reason=finish_reason
+            finish_reason=finish_reason,
+            native_finish_reason=native_finish_reason,
         )

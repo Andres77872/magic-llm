@@ -7,7 +7,7 @@ from magic_llm.model import ModelChat, ModelChatResponse
 from magic_llm.model.ModelChatStream import ChatCompletionModel
 from magic_llm.util.response_mapping import (
     AMAZON_FINISH_REASON_MAP,
-    map_finish_reason,
+    finish_reason_pair,
     build_response,
     build_stream_chunk,
 )
@@ -36,7 +36,7 @@ class ProviderAmazonTitan(AmazonBaseProvider):
         """
         self._validate_vision_support(chat)
         body = json.dumps({
-            "inputText": chat.generic_chat(format='titan'),
+            "inputText": chat.generic_chat(format='titan', messages=chat.get_messages()),
             "textGenerationConfig": {
                 "maxTokenCount": kwargs.get('maxTokenCount', 4096),
                 "temperature": kwargs.get('temperature', 0),
@@ -61,16 +61,15 @@ class ProviderAmazonTitan(AmazonBaseProvider):
         usage = build_usage_model(
             prompt_tokens=response['inputTextTokenCount'],
             completion_tokens=response['results'][0]['tokenCount'],
-            total_tokens=response['inputTextTokenCount'] + response['results'][0]['tokenCount'],
+            # Titan reports no total: build_usage_model derives it and marks it.
+            # Titan has no usage object: its two count fields, by their wire names.
+            provider_usage={'inputTextTokenCount': response['inputTextTokenCount'],
+                            'tokenCount': response['results'][0]['tokenCount']},
         )
 
         # Map completion reason to finish reason
         completion_reason = response['results'][0].get('completionReason', 'FINISH')
-        finish_reason = map_finish_reason(
-            completion_reason,
-            AMAZON_FINISH_REASON_MAP,
-            default='stop'
-        )
+        finish_reason, native_finish_reason = finish_reason_pair(completion_reason, AMAZON_FINISH_REASON_MAP)
 
         # Build standardized response
         return build_response(
@@ -78,7 +77,8 @@ class ProviderAmazonTitan(AmazonBaseProvider):
             model='amazon.titan',
             content=response['results'][0]['outputText'],
             finish_reason=finish_reason,
-            usage=usage
+            usage=usage,
+            native_finish_reason=native_finish_reason,
         )
 
     def transform_stream_chunk(self, event: dict) -> ChatCompletionModel:
@@ -91,15 +91,14 @@ class ProviderAmazonTitan(AmazonBaseProvider):
         Returns:
             A ChatCompletionModel containing the formatted event
         """
-        finish_reason = map_finish_reason(
-            event.get('completionReason'),
-            AMAZON_FINISH_REASON_MAP
-        ) if event.get('completionReason') else None
+        finish_reason, native_finish_reason = finish_reason_pair(
+            event.get('completionReason') or None, AMAZON_FINISH_REASON_MAP)
 
         return build_stream_chunk(
             id='1',
             model=self.model,
             content=event['outputText'],
             finish_reason=finish_reason,
-            index=event.get('index', 0)
+            index=event.get('index', 0),
+            native_finish_reason=native_finish_reason,
         )

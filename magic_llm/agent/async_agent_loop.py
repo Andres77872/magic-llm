@@ -39,6 +39,7 @@ from magic_llm.agent._loop_shared import (
     _reserve_tool_call_ids,
     final_answer_inputs,
     final_answer_tool_calls,
+    provider_options,
     # Parent context ContextVars for nested LLM node execution
     PARENT_BUDGET,
     PARENT_HOOKS,
@@ -47,7 +48,6 @@ from magic_llm.agent._loop_shared import (
 )
 from magic_llm.agent.builtin_tools import create_builtin_todo_bundle
 from magic_llm.agent.hooks import AgentHooks
-from magic_llm.agent.tool_adapters import ToolAdapter, ToolAdapterFactory
 from magic_llm.agent.tool_executor import ToolExecutor
 from magic_llm.agent.types import (
     AgentBudget,
@@ -92,8 +92,6 @@ class AsyncAgentLoop:
         tool_functions: Dict mapping custom names to callables.
         budget: An optional AgentBudget instance (defaults to AgentBudget()).
         hooks: An optional AgentHooks implementation (defaults to no-op).
-        adapter: Deprecated compatibility option retained for direct callers.
-            Canonical tooling behavior does not use this adapter.
         tool_executor: An optional ToolExecutor instance. Created internally if None.
         deduplicate: Enable tool deduplication (default: False, opt-in).
         content_separator: String to join content between iterations (default: "\\n\\n").
@@ -101,8 +99,14 @@ class AsyncAgentLoop:
         heartbeat_cb: Optional async callback invoked periodically (~8s) during
             tool execution to yield SSE keepalive events. Only active when set.
             Defaults to None (no heartbeat).
-        **kwargs: Extra kwargs stored for passthrough to LLM calls.
-            Note: 'engine_type' is explicitly ignored.
+        builtin_todo_tools: Offer the built-in ``todowrite``/``todoread``
+            tools (their schemas only: the loop adds no system text).
+            ``None`` (default) follows
+            ``magic_llm.agent.config.ENABLE_BUILTIN_TODO_TOOLS`` (True).
+        **kwargs: Provider options sent with every LLM call (``model``,
+            ``temperature``, ``structured_output``...). A ``run()``/``stream()``
+            argument name or a value that is not JSON data raises ``TypeError``
+            (``_loop_shared.provider_options``). 'engine_type' is ignored.
     """
 
     def __init__(
@@ -112,7 +116,6 @@ class AsyncAgentLoop:
         tool_functions: Optional[dict[str, Callable[..., Any]]] = None,
         budget: Optional[AgentBudget] = None,
         hooks: Optional[AgentHooks] = None,
-        adapter: Optional[ToolAdapter] = None,
         tool_executor: Optional[ToolExecutor] = None,
         deduplicate: bool = False,
         content_separator: str = "\n\n",
@@ -159,12 +162,6 @@ class AsyncAgentLoop:
         self._configured_budget = copy.deepcopy(self._budget)
         self._hooks = hooks  # None = no-op (handled by _invoke_hook_safely)
 
-        # Adapter: explicit override takes precedence over auto-detection
-        if adapter is not None:
-            self._adapter = adapter
-        else:
-            self._adapter = ToolAdapterFactory.create_for_client(client)
-
         # Tool executor: explicit override or create internally with defaults
         if tool_executor is not None:
             self._executor = tool_executor
@@ -190,7 +187,7 @@ class AsyncAgentLoop:
                 "engine_type=%r is ignored; provider is inferred from client.llm",
                 engine_type,
             )
-        self._generate_kwargs = kwargs
+        self._generate_kwargs = provider_options("AsyncAgentLoop", kwargs)
 
         # Concurrency guard (asyncio.Lock, NOT threading.Lock)
         self._lock = asyncio.Lock()
@@ -225,7 +222,8 @@ class AsyncAgentLoop:
         require_complete_tool_history(checkpoint.messages)
         self._resume_checkpoint = checkpoint.detached()
         chat = ModelChat(max_input_tokens=checkpoint.max_input_tokens,
-                         extra_args=copy.deepcopy(checkpoint.chat_extra_args))
+                         extra_args=copy.deepcopy(checkpoint.chat_extra_args),
+                         max_messages=checkpoint.max_messages)
         chat.messages = copy.deepcopy(checkpoint.messages)
         chat.require_complete_context()
         return chat
@@ -313,7 +311,8 @@ class AsyncAgentLoop:
             builtin_todo_enabled=self._builtin_todo_enabled,
             todos=self._builtin_tool_functions['todoread']()['todos'] if self._builtin_todo_enabled else [],
             base_system_prompt=copy.deepcopy(self._base_system_prompt),
-            max_input_tokens=chat.max_input_tokens, chat_extra_args=copy.deepcopy(chat.extra_args),
+            max_input_tokens=chat.max_input_tokens, max_messages=getattr(chat, 'max_messages', None),
+            chat_extra_args=copy.deepcopy(chat.extra_args),
             requires_context_guard=(self._request_guard is not None or chat._provider_payload_guard is not None
                                     or chat._observer_projection is not None),
             output_candidate=self._output_candidate,
@@ -735,18 +734,7 @@ class AsyncAgentLoop:
                     # wrote beside its calls: it is the model's own context. It never
                     # joins the final answer.
                     if tool_calls:
-                        tool_call_dicts = [
-                            {
-                                "id": tc.id,
-                                "provider_metadata": tc.provider_metadata,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": json.dumps(tc.arguments),
-                                },
-                            }
-                            for tc in tool_calls
-                        ]
+                        tool_call_dicts = [tc.message_entry() for tc in tool_calls]
                         chat.add_tool_call_message(
                             tool_calls=tool_call_dicts,
                             responses_output=response.responses_output,
@@ -992,6 +980,7 @@ class AsyncAgentLoop:
                                         role="assistant",
                                         content=summary.content if summary.content else None,
                                         tool_calls=None,
+                                        reasoning_content=summary.reasoning_content or None,
                                     ),
                                     finish_reason=summary.finish_reason,
                                 )
@@ -1049,18 +1038,7 @@ class AsyncAgentLoop:
                         # Add the tool-call message with the model's text beside its calls
                         # (its own context; never part of the final answer)
                         if tool_calls:
-                            tool_call_dicts = [
-                                {
-                                    "id": tc.id,
-                                    "provider_metadata": tc.provider_metadata,
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc.name,
-                                        "arguments": json.dumps(tc.arguments),
-                                    },
-                                }
-                                for tc in tool_calls
-                            ]
+                            tool_call_dicts = [tc.message_entry() for tc in tool_calls]
                             chat.add_tool_call_message(
                                 tool_calls=tool_call_dicts,
                                 responses_output=response.responses_output,

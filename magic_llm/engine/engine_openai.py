@@ -18,6 +18,7 @@ from magic_llm.engine.openai_adapters import (ProviderOpenAI,
                                               ProviderTogether,
                                               OpenAiBaseProvider)
 from magic_llm.engine.openai_adapters.responses import OpenAIResponsesAdapter
+from magic_llm.engine.request_adjustments import annotate_chunk, annotate_response, collect_request_adjustments
 from magic_llm.model import ModelChat, ModelChatResponse
 from magic_llm.model.ModelAudio import AudioSpeechRequest, AudioTranscriptionsRequest
 from magic_llm.model.ModelChatStream import ChatCompletionModel
@@ -205,7 +206,8 @@ class EngineOpenAI(BaseChat):
 
     @BaseChat.async_intercept_generate
     async def async_generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
-        json_data, headers = self._chat_provider.transform_request(chat, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            json_data, headers = self._chat_provider.transform_request(chat, **kwargs)
         async with (PrivateAsyncHttpClient() if self._private_transport else AsyncHttpClient()) as client:
             response = await client.post_json(url=self.chat_url,
                                               data=json_data,
@@ -214,26 +216,28 @@ class EngineOpenAI(BaseChat):
             with self._output_guard() as guard:
                 if guard is not None:
                     guard.assert_safe(response)
-                return self.transform_response(response)
+                return annotate_response(self.transform_response(response), adjustments)
 
     @BaseChat.sync_intercept_generate
     def generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
         if self._private_transport:
             raise ValueError('Protected custom providers require asynchronous execution')
         # Make the request and read the response.
-        data, headers = self._chat_provider.transform_request(chat, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            data, headers = self._chat_provider.transform_request(chat, **kwargs)
         with HttpClient() as client:
             response = client.post_json(url=self.chat_url,
                                         data=data,
                                         headers=headers,
                                         timeout=kwargs.get('timeout', 30))
-            return self.transform_response(response)
+            return annotate_response(self.transform_response(response), adjustments)
 
     @BaseChat.sync_intercept_stream_generate
     def stream_generate(self, chat: ModelChat, **kwargs):
         if self._private_transport:
             raise ValueError('Protected custom providers require asynchronous execution')
-        data, headers = self._chat_provider.transform_request(chat, stream=True, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            data, headers = self._chat_provider.transform_request(chat, stream=True, **kwargs)
         with HttpClient() as client:
             id_generation = ''
             context = {}
@@ -246,6 +250,8 @@ class EngineOpenAI(BaseChat):
                     if c.id:
                         id_generation = c.id
                     context.update(id_generation=id_generation, last_chunk=c)
+                    # Reported once, on the first chunk.
+                    c, adjustments = annotate_chunk(c, adjustments), None
                     yield c
 
             if self.endpoint == "responses" and not context.get("terminal"):
@@ -254,7 +260,8 @@ class EngineOpenAI(BaseChat):
 
     @BaseChat.async_intercept_stream_generate
     async def async_stream_generate(self, chat: ModelChat, **kwargs):
-        json_data, headers = self._chat_provider.transform_request(chat, stream=True, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            json_data, headers = self._chat_provider.transform_request(chat, stream=True, **kwargs)
         with self._output_guard() as guard:
             async with (PrivateAsyncHttpClient() if self._private_transport else AsyncHttpClient()) as client:
                 id_generation = ''
@@ -271,6 +278,8 @@ class EngineOpenAI(BaseChat):
                         if c.id:
                             id_generation = c.id
                         context.update(id_generation=id_generation, last_chunk=c)
+                        # Reported once, on the first chunk.
+                        c, adjustments = annotate_chunk(c, adjustments), None
                         yield c
 
                 if self.endpoint == "responses" and not context.get("terminal"):

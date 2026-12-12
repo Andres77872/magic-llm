@@ -1,7 +1,10 @@
 import json
 
 from magic_llm.engine.openai_adapters.base_provider import OpenAiBaseProvider
+from magic_llm.exception.ChatException import UnsupportedFeatureError
+from magic_llm.engine._usage_factory import usage_from_openai_payload
 from magic_llm.model.ModelChatStream import ChatCompletionModel
+from magic_llm.util.response_mapping import normalize_openai_choices
 
 
 class ProviderGroq(OpenAiBaseProvider):
@@ -17,6 +20,15 @@ class ProviderGroq(OpenAiBaseProvider):
             **kwargs
         )
 
+    def apply_structured_output(self, data, spec):
+        # https://console.groq.com/docs/structured-outputs: "Streaming and tool
+        # use are not currently supported with Structured Outputs."
+        if data.get('stream') or data.get('tools'):
+            raise UnsupportedFeatureError(
+                'groq', 'structured_output with streaming or tools',
+                'Groq documents that structured outputs support neither streaming nor tool use')
+        super().apply_structured_output(data, spec)
+
     def process_chunk(
         self, chunk: str,
         id_generation: str = '',
@@ -26,7 +38,9 @@ class ProviderGroq(OpenAiBaseProvider):
             if '[DONE]' in chunk:
                 return None
             chunk = json.loads(chunk[5:])
-            chunk['usage'] = chunk.get('x_groq', {}).get('usage', {})
+            usage = chunk.get('x_groq', {}).get('usage')
+            chunk['usage'] = usage_from_openai_payload({'id': chunk.get('id'), 'usage': usage}) if usage else {}
+            normalize_openai_choices(chunk['choices'])
             if len(chunk['choices']) == 0:
                 return None
             chunk = ChatCompletionModel(**chunk)

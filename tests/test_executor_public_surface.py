@@ -143,14 +143,19 @@ def test_a_result_over_its_limit_is_fitted_before_any_cut():
     assert seen == [("big", 200)]
     assert not result.is_error
     assert json.loads(result.content)["note"] == "first 10 of 500"
+    # The caller still sees that the whole output was over its limit.
+    assert (result.output_limit_exceeded, result.output_chars, result.output_limit_chars) == (
+        True, len(json.dumps(big())), 200)
 
 
-def test_a_fitter_that_declines_leaves_the_cut():
-    executor = ToolExecutor(max_content_size=200)
-    executor.set_result_fitter(lambda name, output, limit: None)
-    executor.register("big", big)
-    result = executor.execute(call("big"))
-    assert result.is_error and result.error_type == "ContentTruncated"
+def test_a_fitter_that_declines_or_misses_gives_the_limit_error_never_a_cut():
+    for fitted in (None, big()):
+        executor = ToolExecutor(max_content_size=200)
+        executor.set_result_fitter(lambda name, output, limit, fitted=fitted: fitted)
+        executor.register("big", big)
+        result = executor.execute(call("big"))
+        assert result.is_error and result.error_type == "ToolOutputLimitError"
+        assert result.output_chars == len(json.dumps(big())) and "complete" not in result.content
     with pytest.raises(TypeError):
         executor.set_result_fitter("not callable")
 

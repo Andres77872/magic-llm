@@ -6,11 +6,11 @@ Covers:
 - Slice 1: _check_budget (iteration, wall-clock, tokens)
 - Slice 2: _build_initial_chat, _register_tools_with_executor, _finalize_response
 - Slice 3: _invoke_hook_safely, _compute_fingerprint
-- Slice 4: AgentLoop constructor, defaults, adapter auto-detect, engine_type rejection
+- Slice 4: AgentLoop constructor, defaults, engine_type rejection
 - Slice 5: AgentLoop concurrency guard (threading.Lock)
 - Slice 6: AgentLoop.run() happy path (no tools, single tool, parallel tools)
 - Slice 7: AgentLoop.run() budget enforcement, error paths
-- Slice 8: AgentLoop.run() deduplication, adapter override, state read-only
+- Slice 8: AgentLoop.run() deduplication, state read-only
 - Slice 9: AgentLoop.stream() chunk ordering, separator
 """
 
@@ -33,7 +33,6 @@ from magic_llm.agent.types import (
     AgentState,
 )
 from magic_llm.agent.tool_executor import ToolExecutor
-from magic_llm.agent.tool_adapters import ToolAdapter, ToolAdapterFactory
 from magic_llm.agent._loop_shared import (
     _build_initial_chat,
     _check_budget,
@@ -81,11 +80,6 @@ def _make_tool_call(id="call_1", name="get_weather",
 
 def _todo(todo_id=1, content="Do work", status="in_progress", priority="high"):
     return {"id": todo_id, "content": content, "status": status, "priority": priority}
-
-
-def _make_mock_adapter():
-    """Create a compatibility adapter for constructor-selection tests."""
-    return MagicMock(spec=ToolAdapter)
 
 
 # ─── Slice 1: _check_budget ────────────────────────────────────────────────
@@ -457,27 +451,10 @@ class TestAgentLoopConstructor:
     def test_agent_loop_constructor_with_defaults(self):
         client = MagicMock()
         client.llm = MagicMock()
-        adapter = _make_mock_adapter()
-        with patch.object(
-            ToolAdapterFactory, "create_for_client", return_value=adapter
-        ):
-            from magic_llm.agent.agent_loop import AgentLoop
-            loop = AgentLoop(client, tools=[lambda: None])
-        assert loop._adapter is adapter  # auto-detected
+        from magic_llm.agent.agent_loop import AgentLoop
+        loop = AgentLoop(client, tools=[lambda: None])
         assert loop._budget.max_iterations == 150
         assert loop._deduplicate is False
-
-    def test_agent_loop_constructor_with_explicit_adapter(self):
-        client = MagicMock()
-        client.llm = MagicMock()
-        custom_adapter = _make_mock_adapter()
-        from magic_llm.agent.agent_loop import AgentLoop
-        loop = AgentLoop(
-            client,
-            tools=[lambda: None],
-            adapter=custom_adapter,
-        )
-        assert loop._adapter is custom_adapter
 
     def test_agent_loop_constructor_with_explicit_executor(self):
         client = MagicMock()
@@ -1415,26 +1392,6 @@ class TestAgentLoopDedupAndState:
         # Tool should be called in both runs (dedup resets between runs)
         assert first_count == 1
         assert second_count == 2
-
-    def test_run_explicit_adapter_takes_precedence(self):
-        client = MagicMock()
-        client.llm = MagicMock()
-        client.llm.generate.return_value = _make_response(
-            content="done", finish_reason="stop"
-        )
-        custom_adapter = _make_mock_adapter()
-
-        from magic_llm.agent.agent_loop import AgentLoop
-        loop = AgentLoop(client, tools=[], adapter=custom_adapter)
-
-        loop.run("hello")
-
-        # Adapter override is retained for compatibility/storage, but canonical
-        # agent-loop tooling now goes through magic_llm.engine.tooling.
-        assert loop._adapter is custom_adapter
-        custom_adapter.serialize_tool_defs.assert_not_called()
-        custom_adapter.deserialize_tool_calls.assert_not_called()
-        custom_adapter.serialize_tool_results.assert_not_called()
 
     def test_state_property_returns_copy(self):
         client = MagicMock()

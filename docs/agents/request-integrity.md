@@ -21,10 +21,17 @@ opaque replay data and normalized schemas. It is an estimate rather than a
 provider tokenizer guarantee. The host supplies a finite model/context policy and
 response reserve; `AgentBudget.max_input_tokens` remains a cumulative usage limit.
 
-A guarded chat requires complete context. `ModelChat.require_complete_context()`
-prevents `get_messages()` from silently dropping any history or half of a tool
-exchange when its configured limit is exceeded. If `max_input_tokens` is absent,
-the host guard must enforce its own finite bound. Each loop clones initial chat.
+A guarded chat requires complete context. Without it, a chat over its
+`max_input_tokens` or its `max_messages` leaves out whole older turns, oldest
+first (a turn is a user message and the messages after it, so a tool call stays
+with its results), and rejects the request when its system messages and current
+turn alone do not fit. `ModelChat.require_complete_context()` rejects any
+overflow instead of leaving out history. The rejections are
+`RequestValidationError` with `COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT` or
+`COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT`. If `max_input_tokens` is absent, the
+host guard must enforce its own finite bound. Each loop clones initial chat,
+keeping both limits; a loop checkpoint stores `max_messages` beside
+`max_input_tokens` and a resumed loop applies it.
 
 Register a second check for the **actual final mapped provider JSON**:
 
@@ -53,7 +60,7 @@ response = await client.run_agent_async(
 
 Supported adapters call `chat.validate_provider_payload(payload)` after mapping,
 before debug output or transport: OpenAI chat and Responses, compatible adapters
-using the base path, DeepInfra/SambaNova final overrides, native Anthropic and
+using the base path (DeepInfra and SambaNova included), native Anthropic and
 Google sync/async. Bedrock's baseline payload is checked too, but its package path
 still rejects tool requests. No provider/model certification or support for native
 hosted Skills is implied. Inspect real request sequences for the chosen endpoint.
@@ -89,11 +96,14 @@ executor.register("read_definitions", read_definitions)
 A host-owned callable may also set `_require_complete_output = True` before
 registration. This is useful when public wrappers construct the executor.
 Protected success and normalized error results return either complete content or
-a compact `is_error=True` `ToolOutputLimitError`, never a partial JSON/prompt body
-or `[TRUNCATED]` fragment. Reject incompatible tiny limits during host preflight;
-a limit too small for the atomic error itself fails terminally. Unprotected tools
-retain their prior truncation behavior. Repeated/deduplicated successful calls
-still return complete content under the current call ID.
+a compact `is_error=True` `ToolOutputLimitError`, never a partial JSON/prompt body.
+Reject incompatible tiny limits during host preflight; a limit too small for the
+atomic error itself fails terminally (`ValueError`). Other tools are not cut
+either: an output over the limit gives the same `ToolOutputLimitError` result, or
+a `result_fitter`'s labelled smaller output (`is_error=False`,
+`output_limit_exceeded=True`). `require_complete_output` additionally keeps a
+fitter from replacing the result. Repeated/deduplicated successful calls still
+return complete content under the current call ID.
 
 Use `executor.registered_names()` and `client.registered_tool_names()` for
 read-only collision checks, including a pre-existing task name that has no visible

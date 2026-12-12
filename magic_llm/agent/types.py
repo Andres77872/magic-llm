@@ -30,6 +30,8 @@ are defined there, ensuring consumers of types.py observe the same state as Task
 
 from __future__ import annotations
 
+import copy
+import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar, Dict, Literal, Optional, Union
 
@@ -50,6 +52,14 @@ class ToolResult(BaseModel):
         error_type: The exception class name (e.g. 'ValueError', 'TimeoutError').
         duration_ms: Execution time in milliseconds.
         is_deduplicated: Whether this result was returned from the deduplication cache.
+        output_limit_exceeded: The tool's output was larger than its size
+            limit. Nothing was cut: ``content`` is either the
+            ``ToolOutputLimitError`` result (``is_error=True``) or the
+            smaller output of the executor's result fitter
+            (``is_error=False``).
+        output_chars: The serialized size of the whole output, when it
+            exceeded the limit.
+        output_limit_chars: The limit it exceeded.
     """
 
     tool_call_id: Optional[str] = None
@@ -60,6 +70,9 @@ class ToolResult(BaseModel):
     error_type: Optional[str] = None
     duration_ms: float = 0.0
     is_deduplicated: bool = False
+    output_limit_exceeded: bool = False
+    output_chars: Optional[int] = None
+    output_limit_chars: Optional[int] = None
 
 
 class CanonicalToolCall:
@@ -76,9 +89,14 @@ class CanonicalToolCall:
             parsed as JSON, a human-readable description of the failure.
             Executors must refuse to run the call and surface this as the
             tool error instead of executing with silently-emptied arguments.
+        provider_metadata: Native provider state for an in-process replay
+            (never serialized).
+        extra_content: Provider data the call is sent back with, as the
+            provider's OpenAI-compatible API carries it (Google:
+            ``{"google": {"thought_signature": ...}}``); None when it has none.
     """
 
-    __slots__ = ("id", "name", "arguments", "arguments_error", "provider_metadata")
+    __slots__ = ("id", "name", "arguments", "arguments_error", "provider_metadata", "extra_content")
 
     def __init__(
         self,
@@ -87,12 +105,32 @@ class CanonicalToolCall:
         arguments: dict[str, Any],
         arguments_error: Optional[str] = None,
         provider_metadata: Optional[dict[str, Any]] = None,
+        extra_content: Optional[dict[str, Any]] = None,
     ) -> None:
         self.id = id
         self.name = name
         self.arguments = arguments
         self.arguments_error = arguments_error
         self.provider_metadata = provider_metadata
+        self.extra_content = extra_content
+
+    def message_entry(self) -> dict[str, Any]:
+        """The call as an assistant message's ``tool_calls`` entry (OpenAI format).
+
+        ``provider_metadata`` (native replay state, in process only) and
+        ``extra_content`` (provider data the call goes back with, when it has
+        any) stay on the entry, so the next request can send the call as the
+        provider made it.
+        """
+        entry: dict[str, Any] = {
+            "id": self.id,
+            "provider_metadata": self.provider_metadata,
+            "type": "function",
+            "function": {"name": self.name, "arguments": json.dumps(self.arguments)},
+        }
+        if self.extra_content is not None:
+            entry["extra_content"] = copy.deepcopy(self.extra_content)
+        return entry
 
     def __repr__(self) -> str:
         return f"CanonicalToolCall(id={self.id!r}, name={self.name!r}, arguments={self.arguments!r})"

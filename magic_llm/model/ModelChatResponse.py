@@ -1,8 +1,8 @@
 from typing import Optional, Any, List, Dict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from magic_llm.model.ModelChatStream import UsageModel
+from magic_llm.model.ModelChatStream import ExtraContentSerialization, UsageModel, normalize_reasoning_fields
 
 
 class FunctionCall(BaseModel):
@@ -10,11 +10,13 @@ class FunctionCall(BaseModel):
     arguments: str  # JSON string
 
 
-class ToolCall(BaseModel):
+class ToolCall(ExtraContentSerialization):
     id: Optional[str] = None
     type: Optional[str] = "function"
     provider_metadata: Optional[Dict[str, Any]] = Field(default=None, exclude=True)
     function: Optional[FunctionCall] = None
+    #: Provider data sent back with the call (see ``ExtraContentSerialization``).
+    extra_content: Optional[Dict[str, Any]] = None
 
 
 class Message(BaseModel):
@@ -23,13 +25,26 @@ class Message(BaseModel):
     tool_calls: Optional[List[ToolCall]] = None
     refusal: Optional[str] = None
     annotations: Optional[List[Any]] = []
+    #: The model's reasoning text, kept apart from ``content``; filled by every engine.
+    reasoning_content: Optional[str] = None
+    #: Provider-native fields, kept as sent.
+    reasoning: Optional[str] = None
+    reasoning_details: Optional[Any] = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_reasoning(cls, values: Any) -> Any:
+        return normalize_reasoning_fields(values)
 
 
 class Choice(BaseModel):
     index: int
     message: Message
     logprobs: Optional[Any] = None
+    #: ``stop``, ``length``, ``tool_calls`` or ``content_filter`` (the OpenAI set).
     finish_reason: Optional[str] = None
+    #: The reason exactly as the provider sent it, when it sent one.
+    native_finish_reason: Optional[str] = None
 
 
 class UsageDetails(BaseModel):
@@ -63,6 +78,10 @@ class ModelChatResponse(BaseModel):
     @property
     def content(self) -> Optional[str]:
         return self.choices[0].message.content if self.choices else None
+
+    @property
+    def reasoning_content(self) -> Optional[str]:
+        return self.choices[0].message.reasoning_content if self.choices else None
 
     @property
     def role(self) -> str:

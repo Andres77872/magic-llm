@@ -7,12 +7,19 @@ from abc import ABC
 from typing import Dict, Tuple, Optional, Any
 
 from magic_llm.engine.tooling import map_request_tools
+from magic_llm.engine.request_adjustments import adapt_forced_tool_choice
 from magic_llm.engine._usage_factory import usage_from_openai_payload
-from magic_llm.exception.ChatException import ChatException, ProviderProtocolError
+from magic_llm.exception.ChatException import (
+    ChatException, ProviderProtocolError, RequestOptionsError, UnsupportedFeatureError,
+)
 from magic_llm.model import ModelChat, ModelChatResponse, ModelEmbeddingResponse
+from magic_llm.output_controls import (
+    ReasoningConfig, StructuredOutput, openai_response_format, pop_output_controls,
+)
 from magic_llm.model.ModelAudio import AudioSpeechRequest, AudioTranscriptionsRequest
 from magic_llm.model.ModelChatStream import ChatCompletionModel
 from magic_llm.util.http import AsyncHttpClient, HttpClient, HttpError
+from magic_llm.util.response_mapping import normalize_openai_choices
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +116,13 @@ class OpenAiBaseProvider(ABC):
     supports_tts_async: bool = False
     supports_stt_sync: bool = False
     supports_stt_async: bool = False
+    #: ``response_format`` with ``type: json_schema`` is the Chat Completions
+    #: protocol's own schema mechanism. A provider whose documentation offers
+    #: no schema support turns this off and says why.
+    supports_structured_output: bool = True
+    structured_output_unsupported_reason: Optional[str] = None
+    #: Whether ``json_schema.strict`` is part of the provider's documented shape.
+    structured_output_sends_strict: bool = True
 
     def __init__(self,
                  base_url: str,
@@ -133,6 +147,40 @@ class OpenAiBaseProvider(ABC):
 
         self.kwargs = kwargs
         self.model = model
+
+    @property
+    def provider_label(self) -> str:
+        """Short provider name used in errors, e.g. ``deepseek``."""
+        return type(self).__name__.removeprefix('Provider').lower() or 'openai'
+
+    def apply_structured_output(self, data: Dict[str, Any], spec: StructuredOutput) -> None:
+        """Set ``response_format`` for *spec*, or refuse when there is no mechanism."""
+        if not self.supports_structured_output:
+            raise UnsupportedFeatureError(self.provider_label, 'structured_output',
+                                          self.structured_output_unsupported_reason)
+        if data.get('response_format') is not None:
+            raise RequestOptionsError('Pass either structured_output or response_format, not both')
+        data['response_format'] = openai_response_format(
+            spec, include_strict=self.structured_output_sends_strict)
+
+    def apply_reasoning_config(self, data: Dict[str, Any], config: ReasoningConfig) -> None:
+        """Set ``reasoning_effort``; Chat Completions has no token budget."""
+        if config.budget_tokens is not None:
+            raise UnsupportedFeatureError(self.provider_label, 'reasoning_config budget_tokens',
+                                          'Chat Completions takes reasoning_effort, not a token budget')
+        if config.effort is not None:
+            data['reasoning_effort'] = config.effort
+            if isinstance(data.get('reasoning'), dict):
+                # The nested spelling (Responses, client defaults) must agree.
+                data['reasoning'] = {**data['reasoning'], 'effort': config.effort}
+
+    def apply_output_controls(self, data: Dict[str, Any]) -> None:
+        """Map ``structured_output`` / ``reasoning_config`` out of *data* in place."""
+        structured, reasoning = pop_output_controls(data)
+        if structured is not None:
+            self.apply_structured_output(data, structured)
+        if reasoning is not None:
+            self.apply_reasoning_config(data, reasoning)
 
     def prepare_data(self,
                      chat:
@@ -197,6 +245,7 @@ class OpenAiBaseProvider(ABC):
             data.pop('fallback')
         # Transport controls must reach the HTTP client, never the model body.
         data.pop('timeout', None)
+        self.apply_output_controls(data)
         if data.pop('json_output', False):
             if 'response_format' not in data:
                 data['response_format'] = {"type": "json_object"}
@@ -213,6 +262,9 @@ class OpenAiBaseProvider(ABC):
             data['tool_choice'] = request_tools.tool_choice
         elif 'tool_choice' in data:
             data.pop('tool_choice')
+        # A Claude model served through this API (OpenRouter, a gateway)
+        # rejects forced tool use the same way it does on the Messages API.
+        adapt_forced_tool_choice(data, wire='openai')
 
         chat.validate_provider_payload(data)
 
@@ -239,6 +291,8 @@ class OpenAiBaseProvider(ABC):
         if raw.get('error'):
             raise HttpError('Provider response failed', response_content=json.dumps(raw).encode())
         normalized = dict(raw)
+        normalized['choices'] = deepcopy(raw.get('choices'))
+        normalize_openai_choices(normalized['choices'])
         if normalized.get('usage'):
             normalized['usage'] = usage_from_openai_payload(normalized)
         return ModelChatResponse(**normalized)
@@ -298,6 +352,7 @@ class OpenAiBaseProvider(ABC):
             if 'choices' not in chunk:
                 raise ProviderProtocolError('Provider stream omitted choices')
             chunk['usage'] = usage_from_openai_payload(chunk) if chunk.get('usage') else {}
+            normalize_openai_choices(chunk['choices'])
             if len(chunk['choices']) == 0:
                 if not chunk['usage']:
                     return None
@@ -314,6 +369,7 @@ class OpenAiBaseProvider(ABC):
                     'index': previous_choice.index if previous_choice else 0,
                     'delta': {'content': ''},
                     'finish_reason': previous_choice.finish_reason if previous_choice else None,
+                    'native_finish_reason': previous_choice.native_finish_reason if previous_choice else None,
                 }]
             chunk = ChatCompletionModel(**chunk)
             return chunk

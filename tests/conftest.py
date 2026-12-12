@@ -16,6 +16,79 @@ def offline_token_estimator(monkeypatch):
         monkeypatch.setattr(importlib.import_module(module), 'from_openai', lambda text: text.encode('utf-8'))
 
 
+class ProviderWire:
+    """Offline HTTP boundary of one engine module, sync and async.
+
+    Each request body is parsed and kept in ``requests``. ``replies`` holds
+    what the provider answers, in order: a dict for a JSON response, a list
+    of SSE/JSON-line frames (str) for a stream, or an exception the HTTP
+    client raises (an ``HttpError`` for a failed request).
+    """
+
+    def __init__(self, monkeypatch, module: str):
+        self.requests: list[dict] = []
+        self.urls: list[str] = []
+        self.replies: list[Any] = []
+        wire = self
+
+        def receive(url, data):
+            wire.urls.append(str(url))
+            wire.requests.append(json.loads(data))
+            reply = wire.replies.pop(0)
+            if isinstance(reply, BaseException):
+                raise reply
+            return reply
+
+        class SyncHttp:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def post_json(self, *, url, data, **kwargs): return receive(url, data)
+            def stream_request(self, method, url, data=None, **kwargs):
+                yield from receive(url, data)
+
+        class AsyncHttp:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def post_json(self, *, url, data, **kwargs): return receive(url, data)
+            async def post_stream(self, url, data=None, **kwargs):
+                for frame in receive(url, data):
+                    yield frame.encode()
+
+        monkeypatch.setattr(f'magic_llm.engine.{module}.HttpClient', SyncHttp)
+        monkeypatch.setattr(f'magic_llm.engine.{module}.AsyncHttpClient', AsyncHttp)
+
+
+@pytest.fixture
+def provider_wire(monkeypatch):
+    """``provider_wire('engine_anthropic')`` installs a :class:`ProviderWire`."""
+    return lambda module: ProviderWire(monkeypatch, module)
+
+
+def sse(*events: dict, named: bool = False) -> list[str]:
+    """``data:`` frames for *events*; with *named*, each after its ``event:`` line."""
+    frames = []
+    for event in events:
+        if named:
+            frames.append(f"event: {event['type']}")
+        frames.append('data: ' + json.dumps(event))
+        frames.append('')
+    return frames
+
+
+async def call(llm, chat, mode: str, **kwargs):
+    """Run one public call: ``generate``, ``async_generate``, ``stream`` or ``async_stream``."""
+    if mode == 'generate':
+        return llm.generate(chat, **kwargs)
+    if mode == 'async_generate':
+        return await llm.async_generate(chat, **kwargs)
+    if mode == 'stream':
+        return list(llm.stream_generate(chat, **kwargs))
+    return [chunk async for chunk in llm.async_stream_generate(chat, **kwargs)]
+
+
+CALL_MODES = ('generate', 'async_generate', 'stream', 'async_stream')
+
+
 def assert_forced_weather_response(response, name):
     calls = response.tool_calls
     assert calls, f"Expected the forced function {name}"

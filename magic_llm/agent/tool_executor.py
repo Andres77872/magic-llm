@@ -9,11 +9,13 @@ This module provides the ToolExecutor class responsible for:
 - Structured error capture (ToolResult with is_error, error, error_type)
 - Ordering of serial (stateful) tools, in batches and across single calls
 - Cancellation of a running call by its id
-- A caller-supplied fitter for results over their size limit
+- Results over their size limit: never cut; a fitter's smaller output or a
+  ToolOutputLimitError result
 
 Extension points for a subclass or a host (public, documented):
-``error_result``, ``fingerprint``, ``timeout_for``, ``content_limit``,
-``serialize_output``, ``fork``, ``cancel`` and ``set_result_fitter``.
+``error_result``, ``output_limit_result``, ``fingerprint``, ``timeout_for``,
+``content_limit``, ``serialize_output``, ``fork``, ``cancel`` and
+``set_result_fitter``.
 """
 
 from __future__ import annotations
@@ -24,12 +26,14 @@ import contextvars
 import hashlib
 import json
 import math
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any, Callable
 
 from magic_llm.agent.types import CanonicalToolCall, ToolResult
+from magic_llm.exception.ChatException import ToolOutputLimitError, tool_output_limit_message
 from magic_llm.util import is_async_callable
 from magic_llm.util.async_bridge import await_thread_future, submit_in_daemon_thread
 
@@ -39,6 +43,16 @@ CURRENT_TOOL_CALL: contextvars.ContextVar[CanonicalToolCall | None] = contextvar
 )
 """Current invocation identity, isolated across concurrent tool tasks/threads."""
 
+#: Default size limit of one tool result, in serialized characters. It
+#: protects the model's context window: every result is sent back to the
+#: model as a message of the conversation. A result over its limit is never
+#: cut: the model receives a ``ToolOutputLimitError`` (see
+#: ``ToolExecutor.output_limit_result``).
+DEFAULT_MAX_CONTENT_SIZE = 50000
+
+#: ``error_type`` of a result whose output was over its size limit.
+TOOL_OUTPUT_LIMIT_ERROR = "ToolOutputLimitError"
+
 
 class ToolExecutor:
     """Isolated tool execution with parallel support and structured results.
@@ -46,8 +60,13 @@ class ToolExecutor:
     Args:
         per_tool_timeout: Default timeout in seconds for each tool execution (default: 30.0).
         enable_dedup: Enable fingerprint-based deduplication (default: False).
-        max_content_size: Global max content size in characters (default: 50000).
-            Content exceeding this limit is truncated with a [TRUNCATED] suffix.
+        max_content_size: Size limit of one tool result, in serialized
+            characters (default: ``DEFAULT_MAX_CONTENT_SIZE``, 50000). It
+            protects the model's context window. A result over it is never
+            cut: the model gets a ``ToolOutputLimitError`` result that gives
+            the output's size and the limit and asks for a narrower call,
+            and the ``ToolResult`` has ``output_limit_exceeded=True``,
+            ``output_chars`` and ``output_limit_chars``.
         max_content_sizes: Per-tool-name max content size overrides.
             Key is tool name, value is max chars. Takes precedence over global.
         tool_timeouts: Per-tool-name timeout overrides in seconds.
@@ -56,17 +75,19 @@ class ToolExecutor:
             concurrent single calls (``execute_async`` called by a host one
             call at a time) they run one at a time, in arrival order.
         result_fitter: ``fitter(tool_name, output, limit)`` called when a
-            result's serialized size exceeds its limit, before any cut. It
-            returns a smaller output that says what it left out, or None to
-            let the cut happen. A fitted result that still exceeds the limit
-            is cut.
+            result's serialized size exceeds its limit. It returns a smaller
+            output that says what it left out (a labelled preview, the first
+            items of a list with their count), or None. The fitted output is
+            sent with ``output_limit_exceeded=True`` and ``is_error=False``.
+            None, or a fitted output still over the limit, gives the
+            ``ToolOutputLimitError`` result.
     """
 
     def __init__(
         self,
         per_tool_timeout: float = 30.0,
         enable_dedup: bool = False,
-        max_content_size: int = 50000,
+        max_content_size: int = DEFAULT_MAX_CONTENT_SIZE,
         max_content_sizes: dict[str, int] | None = None,
         tool_timeouts: dict[str, float] | None = None,
         dedup_excluded_tools: set[str] | None = None,
@@ -193,7 +214,12 @@ class ToolExecutor:
         return self._max_content_sizes.get(tool_name, self._max_content_size)
 
     def require_complete_output(self, *names: str) -> None:
-        """Opt tools into atomic size errors instead of partial body fragments."""
+        """Hold these tools' every result, error results included, to the limit.
+
+        Their results skip the result fitter, and an error result over the
+        limit (a long exception message) becomes the ``ToolOutputLimitError``
+        result too. Every tool's successful output is held to the limit.
+        """
         self._complete_output_tools.update(names)
         for name in names:
             self._invalidate_tool_cache(name)
@@ -205,12 +231,56 @@ class ToolExecutor:
     def _limit_complete_result(self, result: ToolResult) -> ToolResult:
         if (self._requires_complete_output(result.name) and
                 len(result.content) > self.content_limit(result.name)):
-            content = '{"error":"Tool output exceeds limit","type":"ToolOutputLimitError"}'
-            if len(content) > self.content_limit(result.name):
-                raise ValueError('Tool content limit cannot fit an atomic error result')
-            return result.model_copy(update={"content": content, "is_error": True,
-                "error": "Tool output exceeds limit", "error_type": "ToolOutputLimitError"})
+            limited = self.output_limit_result(
+                CanonicalToolCall(result.tool_call_id, result.name, {}),
+                len(result.content), self.content_limit(result.name), result.duration_ms)
+            return result.model_copy(update=limited.model_dump(
+                include={"content", "is_error", "error", "error_type", "output_limit_exceeded",
+                         "output_chars", "output_limit_chars"}))
         return result
+
+    @staticmethod
+    def output_limit_result(
+        tool_call: CanonicalToolCall, output_chars: int, limit: int, duration_ms: float = 0.0,
+        fit_within: int | None = None,
+    ) -> ToolResult:
+        """The result for an output of *output_chars* over its *limit*.
+
+        Nothing of the output is sent. The model reads
+        ``{"error": ..., "type": "ToolOutputLimitError", "output_chars": N,
+        "limit_chars": L}``, where the error says the limit keeps tool results
+        within its context window and asks for a narrower call. The content
+        itself stays within *fit_within* (default: *limit*): a shorter
+        envelope is used when the full one does not fit, and a limit too small
+        for any error raises ``ValueError`` (a configuration error, not a tool
+        failure).
+        """
+        fit_within = limit if fit_within is None else fit_within
+        message = tool_output_limit_message(tool_call.name, output_chars, limit)
+        for envelope in (
+            {"error": message, "type": TOOL_OUTPUT_LIMIT_ERROR,
+             "output_chars": output_chars, "limit_chars": limit},
+            {"error": "Tool output exceeds limit", "type": TOOL_OUTPUT_LIMIT_ERROR,
+             "output_chars": output_chars, "limit_chars": limit},
+            {"error": "Tool output exceeds limit", "type": TOOL_OUTPUT_LIMIT_ERROR},
+        ):
+            content = json.dumps(envelope)
+            if len(content) <= fit_within:
+                break
+        else:
+            raise ValueError('Tool content limit cannot fit an atomic error result')
+        return ToolResult(
+            tool_call_id=tool_call.id,
+            name=tool_call.name,
+            content=content,
+            is_error=True,
+            error=message,
+            error_type=TOOL_OUTPUT_LIMIT_ERROR,
+            duration_ms=duration_ms,
+            output_limit_exceeded=True,
+            output_chars=output_chars,
+            output_limit_chars=limit,
+        )
 
     @staticmethod
     def _invoke_sync(fn: Callable[..., Any], tool_call: CanonicalToolCall) -> Any:
@@ -636,6 +706,11 @@ class ToolExecutor:
         calls ``ToolExecutor.error_result`` for everything else.
         """
         duration_ms = (time.monotonic() - start) * 1000
+        if isinstance(exc, ToolOutputLimitError):
+            # The tool held its own output to a limit: the same result as the
+            # executor's limit gives, sizes included.
+            return ToolExecutor.output_limit_result(
+                tool_call, exc.output_chars, exc.limit_chars, duration_ms, fit_within=sys.maxsize)
         error_type = type(exc).__name__
         # str(exc) is "" for a bare raise of many exception types; an empty
         # error renders as an unexplained failure everywhere downstream.
@@ -653,7 +728,7 @@ class ToolExecutor:
     def _build_output_result(
         self, tool_call: CanonicalToolCall, output: Any, duration_ms: float
     ) -> ToolResult:
-        """Serialize a successful tool return, reporting truncation with a cause."""
+        """Serialize a successful tool return; an output over its limit is never cut."""
         if self._requires_complete_output(tool_call.name):
             return self._limit_complete_result(ToolResult(
                 tool_call_id=tool_call.id, name=tool_call.name,
@@ -663,34 +738,32 @@ class ToolExecutor:
             output, tool_name=tool_call.name
         )
         limit = self._resolve_max_content_size(tool_call.name)
-        if full_chars > limit and self._result_fitter is not None:
-            fitted = self._result_fitter(tool_call.name, output, limit)
-            if fitted is not None:
-                content, full_chars = self._serialize_output_with_size(
-                    fitted, tool_name=tool_call.name
-                )
-        truncated = full_chars > limit
-        if truncated:
-            error_msg = (
-                f"Tool '{tool_call.name}' produced {full_chars} characters; "
-                f"output was truncated to the {limit}-character limit"
-            )
+        if full_chars <= limit:
             return ToolResult(
                 tool_call_id=tool_call.id,
                 name=tool_call.name,
                 content=content,
-                is_error=True,
-                error=error_msg,
-                error_type="ContentTruncated",
+                is_error=False,
                 duration_ms=duration_ms,
             )
-        return ToolResult(
-            tool_call_id=tool_call.id,
-            name=tool_call.name,
-            content=content,
-            is_error=False,
-            duration_ms=duration_ms,
-        )
+        if self._result_fitter is not None:
+            fitted = self._result_fitter(tool_call.name, output, limit)
+            if fitted is not None:
+                fitted_content, fitted_chars = self._serialize_output_with_size(
+                    fitted, tool_name=tool_call.name
+                )
+                if fitted_chars <= limit:
+                    return ToolResult(
+                        tool_call_id=tool_call.id,
+                        name=tool_call.name,
+                        content=fitted_content,
+                        is_error=False,
+                        duration_ms=duration_ms,
+                        output_limit_exceeded=True,
+                        output_chars=full_chars,
+                        output_limit_chars=limit,
+                    )
+        return self.output_limit_result(tool_call, full_chars, limit, duration_ms)
 
     def timeout_for(self, tool_name: str) -> float:
         """Resolve the effective timeout for a tool name.
@@ -742,29 +815,16 @@ class ToolExecutor:
     def _serialize_output_with_size(
         self, output: Any, tool_name: str | None = None
     ) -> tuple[str, int]:
-        """Serialize tool output, returning (content, pre-truncation length).
+        """Serialize tool output, returning ``(content, len(content))``, whole.
 
-        Attempts JSON serialization first; falls back to str() for
-        non-JSON-serializable objects. If the resulting string exceeds
-        the max content size for the tool, it is truncated with a
-        [TRUNCATED] suffix.
+        The size limit is applied by the caller, which sends the
+        ``ToolOutputLimitError`` result instead of a cut output.
         """
         result = self.serialize_output(output)
-
-        full_chars = len(result)
-        max_size = self._resolve_max_content_size(tool_name or "")
-        if full_chars > max_size:
-            result = result[:max_size] + "[TRUNCATED]"
-
-        return result, full_chars
+        return result, len(result)
 
     def _serialize_output(self, output: Any, tool_name: str | None = None) -> str:
-        """Serialize tool output to a string with size enforcement.
-
-        Retained for compatibility; see _serialize_output_with_size, which
-        also reports the pre-truncation length so callers can attach a
-        truncation cause instead of a bare error flag.
-        """
+        """Serialize tool output to a string, whole (retained for compatibility)."""
         content, _ = self._serialize_output_with_size(output, tool_name=tool_name)
         return content
 

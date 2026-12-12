@@ -19,8 +19,40 @@ client = MagicLLM(
 - Vision input is supported through `ModelChat.add_user_message(..., image=...)` for vision-capable Claude models.
 - Model discovery is supported through `client.list_models()` and `client.async_list_models()`.
 - When `max_tokens` is not supplied, the Anthropic engine sets a default of `4096`.
+- The Messages API has no system role inside `messages`; the top-level `system` holds the system prompt ([Messages API](https://platform.claude.com/docs/en/api/messages)). Every `system` and `developer` message, wherever it appears, is joined into `system` in order, with a blank line between them; a later one loses its position in the conversation. List content gives the text of its `text` parts; any other part in a system or developer message raises `RequestOptionsError` (`INVALID_REQUEST_OPTIONS`) before any request.
+- A text block must contain at least one character ([Messages API](https://platform.claude.com/docs/en/api/messages)). Empty text is not sent: an assistant message with `content=None` or `""` and tool calls is sent as its `tool_use` blocks only, and a tool result with `content=None` is sent without `content`. A message left with nothing to send raises `ChatException` with `EMPTY_MESSAGE_CONTENT` before any request; it is not retried.
+- `stop_reason` becomes `finish_reason`: `end_turn`, `stop_sequence` and `pause_turn` → `stop`; `max_tokens` and `model_context_window_exceeded` → `length`; `tool_use` → `tool_calls`; `refusal` → `content_filter` ([handling stop reasons](https://platform.claude.com/docs/en/api/handling-stop-reasons)). The original value is `native_finish_reason`.
+- A stream ends with `message_stop` ([streaming](https://platform.claude.com/docs/en/build-with-claude/streaming)). A stream that closes before it fails with `ProviderProtocolError` (as `PROVIDER_STREAM_INTERRUPTED` once text went out). The final chunk's usage is `message_start`'s usage updated by each `message_delta`, whose counts are cumulative; `usage.provider_usage` holds that merged object.
 - Audio is unsupported, and TTS/STT methods raise `UNSUPPORTED_MEDIA_OPERATION`.
 - Embeddings are not implemented: `embedding()` and `async_embedding()` return `None`.
+
+## Forced tool choice
+
+`tool_choice="required"` (sent as `{"type": "any"}`) and a named tool (sent as `{"type": "tool", "name": ...}`) force a tool call. Anthropic rejects both with a 400 in two cases and says to send `auto` instead. Magic LLM sends `{"type": "auto"}` in those cases and leaves the tools and their schemas unchanged:
+
+| Case | Reason code |
+| --- | --- |
+| Claude Opus 5.5, Sonnet 5.5, Fable 5.1, Fable 5.2, Mythos 5.1, Mythos 5.2 (any model ID that starts with one of these, such as `claude-sonnet-5-5-20260929`) | `model_rejects_forced_tool_use` |
+| Manual extended thinking: `thinking={"type": "enabled", ...}` or `reasoning_config=ReasoningConfig(budget_tokens=...)`, on any model | `extended_thinking_rejects_forced_tool_use` |
+
+Sources: [Forced tool use not supported](https://platform.claude.com/docs/en/api/errors#forced-tool-use-not-supported), [Forcing tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use), and [Thinking with tool use](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-with-tool-use) (checked 2026-12-11). Other models, adaptive thinking, `auto` and `none` keep the value you pass. Claude Haiku 5.5, Opus 5, and Sonnet 5 accept forced tool use.
+
+The change is reported, never silent:
+
+- `generate` / `async_generate`: `response.provider_extra["request_adjustments"]`.
+- `stream_generate` / `async_stream_generate`: `extras["request_adjustments"]` on the first chunk.
+- An INFO log line from `magic_llm.engine.request_adjustments` with the option, model, and reason.
+
+Each entry looks like this:
+
+```python
+{"option": "tool_choice", "requested": {"type": "any"}, "sent": {"type": "auto"},
+ "reason": "model_rejects_forced_tool_use"}
+```
+
+`auto` does not guarantee a tool call, so check `response.tool_calls`. Anthropic recommends `auto` together with `strict: true` tool definitions, a prompt that says when to use the tool, or `structured_output` when you need the reply itself as JSON.
+
+The same rule applies to these models through OpenRouter and other OpenAI-compatible endpoints; see [OpenRouter](openai.md#openrouter).
 
 ## Example
 

@@ -6,7 +6,12 @@ import signal
 import subprocess
 import sys
 
+from magic_llm.exception.ChatException import ToolOutputLimitError, tool_output_limit_message
+
 logger = logging.getLogger(__name__)
+
+#: What ``PythonExecutor`` does with printed output over ``max_output_chars``.
+OUTPUT_LIMIT_MODES = ('error', 'preview')
 
 # Builtins to block in restricted mode
 _RESTRICTED_BUILTINS_BLOCK = frozenset({
@@ -20,6 +25,18 @@ class PythonExecutor:
     Registered as a tool via its __call__ method.
     magic-llm's normalize_openai_tools() auto-extracts schema from
     the __call__ signature: (code: str) -> str
+
+    Output limit: ``max_output_chars`` (default 8000) protects the model's
+    context window, since the printed output is returned to the model as the
+    tool result. Output over it is never cut silently. With
+    ``output_limit="error"`` (the default) nothing of it is returned:
+    ``execute_async`` raises ``ToolOutputLimitError`` and the synchronous call
+    returns its JSON error (``{"error", "type": "ToolOutputLimitError",
+    "output_chars", "limit_chars"}``). With ``output_limit="preview"`` the
+    result is a preview that says so, with the sizes: a header line, the first
+    and the last characters, and a line with how many characters in between
+    were left out; the whole preview stays within ``max_output_chars``. A
+    limit too small to hold a preview gives the error.
 
     Safety modes:
         - "subprocess" (default): Code runs in a separate process with no access
@@ -37,10 +54,15 @@ class PythonExecutor:
         safety_mode: str = "subprocess",
         timeout: float = 30.0,
         max_output_chars: int = 8000,
+        output_limit: str = 'error',
     ):
+        if output_limit not in OUTPUT_LIMIT_MODES:
+            raise ValueError(f"output_limit must be one of {OUTPUT_LIMIT_MODES}")
         self.safety_mode = safety_mode
         self.timeout = timeout
+        # Protects the model's context window (see the class doc).
         self.max_output_chars = max_output_chars
+        self.output_limit = output_limit
 
         if self.safety_mode == "in_process":
             logger.warning(
@@ -125,7 +147,7 @@ class PythonExecutor:
             raise
         if process.returncode != 0:
             raise RuntimeError(stderr.decode(errors="replace").strip() or "Unknown error")
-        return self._truncate(stdout.decode(errors="replace"))
+        return self._limit_output(stdout.decode(errors="replace"), raise_errors=True)
 
     @staticmethod
     async def _terminate_subprocess(process) -> None:
@@ -156,7 +178,7 @@ class PythonExecutor:
             if result.returncode != 0:
                 error_info = result.stderr.strip() if result.stderr else "Unknown error"
                 return json.dumps({"error": error_info})
-            return self._truncate(output)
+            return self._limit_output(output, raise_errors=False)
         except subprocess.TimeoutExpired:
             return json.dumps({
                 "error": f"Execution timed out after {self.timeout}s"
@@ -194,11 +216,11 @@ class PythonExecutor:
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 exec(code, globals_dict)  # noqa: S102
-            return self._truncate(buf.getvalue())
         except Exception as e:
             if raise_errors:
                 raise
             return json.dumps({"error": f"{type(e).__name__}: {e}"})
+        return self._limit_output(buf.getvalue(), raise_errors=raise_errors)
 
     def _exec_in_process(self, code: str, *, raise_errors: bool = False) -> str:
         """Execute code in-process with full builtins access.
@@ -212,16 +234,37 @@ class PythonExecutor:
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 exec(code, {})  # noqa: S102
-            return self._truncate(buf.getvalue())
         except Exception as e:
             if raise_errors:
                 raise
             return json.dumps({"error": f"{type(e).__name__}: {e}"})
+        return self._limit_output(buf.getvalue(), raise_errors=raise_errors)
 
-    def _truncate(self, output: str) -> str:
-        """Truncate output if it exceeds max_output_chars."""
-        if len(output) > self.max_output_chars:
-            return output[: self.max_output_chars] + (
-                f"\n... [truncated {len(output) - self.max_output_chars} chars]"
-            )
-        return output
+    def _limit_output(self, output: str, *, raise_errors: bool) -> str:
+        """*output* within ``max_output_chars``: whole, a labelled preview, or the error."""
+        size, limit = len(output), self.max_output_chars
+        if size <= limit:
+            return output
+        if self.output_limit == 'preview':
+            preview = self._preview(output, limit)
+            if preview is not None:
+                return preview
+        if raise_errors:
+            raise ToolOutputLimitError(self.__name__, size, limit)
+        return json.dumps({"error": tool_output_limit_message(self.__name__, size, limit),
+                           "type": "ToolOutputLimitError", "output_chars": size, "limit_chars": limit})
+
+    @staticmethod
+    def _preview(output: str, limit: int) -> str | None:
+        """The first and last characters of *output*, labelled, within *limit*; None if none fit."""
+        size = len(output)
+        header = (f"[Output preview: the output is {size} characters, over the {limit}-character "
+                  "limit. Its first and last characters follow; the middle is left out.]\n")
+        # Sized for the largest count the gap line can hold, so the preview fits.
+        gap_room = len(f"\n[... {size} characters left out ...]\n")
+        budget = limit - len(header) - gap_room
+        if budget < 2:
+            return None
+        head, tail = budget - budget // 2, budget // 2
+        gap = f"\n[... {size - head - tail} characters left out ...]\n"
+        return header + output[:head] + gap + output[size - tail:]

@@ -23,7 +23,6 @@ def test_openai_usage_preserves_details_and_derives_missing_total():
         "usage": {
             "prompt_tokens": 10,
             "completion_tokens": 5,
-            "total_tokens": 0,
             "prompt_tokens_details": {"cached_tokens": 4, "audio_tokens": 2},
             "completion_tokens_details": {
                 "accepted_prediction_tokens": 3,
@@ -34,7 +33,7 @@ def test_openai_usage_preserves_details_and_derives_missing_total():
         },
     })
 
-    assert usage.total_tokens == 15
+    assert (usage.total_tokens, usage.total_tokens_source) == (15, "derived")
     assert usage.provider_request_id == "chatcmpl_123"
     assert usage.service_tier == "default"
     assert usage.prompt_tokens_details.cached_tokens == 4
@@ -52,7 +51,7 @@ def test_google_usage_preserves_cache_thought_tool_use_and_response_id():
         {
             "promptTokenCount": 12,
             "candidatesTokenCount": 3,
-            "totalTokenCount": 0,
+            "totalTokenCount": 24,
             "cachedContentTokenCount": 4,
             "thoughtsTokenCount": 5,
             "toolUsePromptTokenCount": 6,
@@ -60,7 +59,8 @@ def test_google_usage_preserves_cache_thought_tool_use_and_response_id():
         provider_request_id="gemini_response_123",
     )
 
-    assert usage.total_tokens == 15
+    # Gemini's total includes thought and tool-use prompt tokens: kept as reported.
+    assert (usage.total_tokens, usage.total_tokens_source) == (24, "provider")
     assert usage.provider_request_id == "gemini_response_123"
     assert usage.prompt_tokens_details.cached_tokens == 4
     assert usage.completion_tokens_details.reasoning_tokens == 5

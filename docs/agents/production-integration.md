@@ -10,6 +10,27 @@ or call `executor.fork()` for each run.
 
 ## Tool execution and cancellation
 
+**Tool output size.** Every tool result goes back to the model as a message, so
+its serialized size has a limit: `max_content_size` (default 50,000 characters),
+`max_content_sizes` per tool, read with `content_limit(name)`. It protects the
+model's context window. An output over its limit is never cut. Without a
+`result_fitter`, the model gets a `ToolOutputLimitError` result (`is_error=True`)
+with the output's size, the limit and a request for a narrower call, and the
+`ToolResult` the host sees (in `on_tool_complete` too) has
+`output_limit_exceeded=True`, `output_chars` and `output_limit_chars`. A tool
+that raises `magic_llm.exception.ChatException.ToolOutputLimitError` itself gets
+the same result.
+
+`magic_llm.util.python_executor.PythonExecutor` holds printed output to
+`max_output_chars` (default 8,000) for the same reason. With
+`output_limit="error"` (the default) none of an over-limit output is returned:
+`execute_async` raises `ToolOutputLimitError`, which the executor turns into the
+result above, and the sync call returns the same JSON error. With
+`output_limit="preview"` it returns the first and last characters under a
+header that gives the output's size and the limit and says the middle was left
+out; the preview stays within `max_output_chars`. Any other `output_limit`
+raises `ValueError`.
+
 `ToolExecutor(max_parallel_tools=8, serial_tools={"doc_edit", "doc_create"})`
 bounds concurrent execution in a model's tool batch. Set `serial_tools` for every
 stateful operation that must observe preceding results. Each such call is an
@@ -21,7 +42,7 @@ serialized when the built-ins are disabled.
 
 Deduplication is opt-in. Use it for deterministic reads; exclude writes and reads
 whose answer can change using `exclude_from_dedup`. Repeated cached results keep
-the current invocation ID. Failed/truncated results are not cached; replacing or
+the current invocation ID. Failed and over-limit results are not cached; replacing or
 removing a registered tool invalidates its cache. This cache is not a durable
 idempotency mechanism for database writes.
 
@@ -75,7 +96,8 @@ the engine. Hosts that retry on their own pass `retries=1`.
 | `serialize_output(output)` | How a result becomes the text the model reads. Override to change the JSON encoding |
 | `serial_tools=` / `serialize_tools(...)` | Stateful tools: barriers in a batch, and one at a time across concurrent single `execute_async` calls (a bridge that executes calls as they arrive) |
 | `cancel(tool_call_id)`, `running_call_ids()` | Cancel a call in flight; it returns `error_type="ToolCallCancelled"`. A sync tool's thread cannot be stopped and is left to finish, its result discarded |
-| `result_fitter=` / `set_result_fitter(fn)` | `fn(name, output, limit)` returns a smaller output that says what it left out, before any cut. `None` lets the cut happen |
+| `result_fitter=` / `set_result_fitter(fn)` | `fn(name, output, limit)` returns a smaller output that says what it left out (a labelled preview, the first items with their count). It is sent with `is_error=False` and `output_limit_exceeded=True`. `None`, or an output still over the limit, gives the `ToolOutputLimitError` result. No output is ever cut |
+| `output_limit_result(tool_call, output_chars, limit)` | The `ToolOutputLimitError` result for an output over its limit: `is_error=True`, `error_type="ToolOutputLimitError"`, `output_limit_exceeded=True`, `output_chars`, `output_limit_chars`, and content `{"error", "type", "output_chars", "limit_chars"}` that asks the model for a narrower call (shorter forms when the limit is small). A limit too small for the shortest form raises `ValueError` |
 | `fork()` | The per-run copy: own registry, caches, limits, calls in flight and locks. Other attributes, a subclass's included, are shared |
 
 **Ending at the limit with an answer.** `AgentBudget(max_iterations=60,
@@ -209,7 +231,9 @@ todos. The default `None` preserves the package flag; explicit values avoid
 cross-user configuration changes. Built-in todos are a run-local plan, not a
 session database: they reset every run, accept at most 100 items and 2,000
 characters per item, preserve stable IDs, and allow at most one in-progress item.
-Invalid updates leave the previous list intact. Display plans and tool outcomes
+Both limits protect the model's context window, since the whole list is sent back
+to the model; a list over them is refused with an error that gives the count or
+length and the limit, never cut. Invalid updates leave the previous list intact. Display plans and tool outcomes
 without exposing hidden model reasoning.
 
 ## Design references and verification

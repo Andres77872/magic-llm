@@ -1,8 +1,8 @@
 # Troubleshooting
 
-## Azure chat fails with `STREAM_GENERATION_ERROR`
+## Azure chat fails with `GENERATION_ERROR` or `STREAM_GENERATION_ERROR`
 
-`engine="azure"` is speech-only. Chat generation raises `NotImplementedError` internally, which is not retried; without a fallback the call raises `ChatException` (`error_code="STREAM_GENERATION_ERROR"`, `__context__` is the `NotImplementedError`). Use Azure for speech APIs or switch chat workloads to another engine.
+`engine="azure"` is speech-only. Chat generation raises `NotImplementedError` internally, which is not retried; without a fallback the call raises `ChatException` (`error_code="GENERATION_ERROR"`, or `"STREAM_GENERATION_ERROR"` from a stream call; `__cause__` is the `NotImplementedError` and `failure.code` is `NOT_IMPLEMENTED`). Use Azure for speech APIs or switch chat workloads to another engine.
 
 ## Model discovery errors
 

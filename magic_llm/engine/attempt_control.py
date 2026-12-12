@@ -18,6 +18,7 @@ from magic_llm.exception.ChatException import ChatException, RequestValidationEr
 from magic_llm.model.ModelChatStream import ChatMetaModel
 from magic_llm.util.http import HttpError
 from magic_llm.util.private_output import PrivateOutputError
+from magic_llm.output_controls import ReasoningConfig, StructuredOutput, snapshot_option
 
 
 class ProviderAttemptControlError(ChatException):
@@ -25,11 +26,16 @@ class ProviderAttemptControlError(ChatException):
 
 
 class ProviderStreamInterrupted(ProviderAttemptControlError):
-    """An emitted response cannot be replaced by a transparent retry."""
+    """An emitted response cannot be replaced by a transparent retry.
 
-    def __init__(self):
+    ``detail`` is optional text that is already safe to show, such as
+    ``failure_message(error)``; never a provider body.
+    """
+
+    def __init__(self, detail: str | None = None):
+        message = 'Provider stream failed after emitting response data'
         super().__init__(
-            'Provider stream failed after emitting response data',
+            f'{message}: {detail}' if detail else message,
             error_code='PROVIDER_STREAM_INTERRUPTED',
         )
 
@@ -164,6 +170,8 @@ def _request_options(kwargs: dict[str, Any]) -> dict[str, Any]:
                                 ('secret', 'access_key', 'auth_token', 'api_key'))}
         if isinstance(value, (list, tuple)):
             return [sanitize(item) for item in value]
+        if isinstance(value, (StructuredOutput, ReasoningConfig)):
+            return sanitize(snapshot_option(value))
         return copy.deepcopy(value)
 
     # Callers supply the effective defaults + overrides after per-attempt policy.
@@ -284,13 +292,19 @@ async def _observe(engine, chat, attempt, outcome, content, started):
 
 
 #: Refusals the library raises before dispatch that every retry repeats.
-LOCAL_PERMANENT_CODES = frozenset({'TOOL_WIRING_NOT_IMPLEMENTED'})
+LOCAL_PERMANENT_CODES = frozenset({'TOOL_WIRING_NOT_IMPLEMENTED', 'PROVIDER_FEATURE_UNSUPPORTED',
+                                   'INVALID_REQUEST_OPTIONS', 'EMPTY_MESSAGE_CONTENT'})
+
+
+def is_local_rejection(error):
+    """A refusal raised by the library itself before any provider request."""
+    return isinstance(error, ChatException) and error.error_code in LOCAL_PERMANENT_CODES
 
 
 def is_permanent_provider_error(error):
     if isinstance(error, (RequestValidationError, PrivateOutputError)):
         return True
-    if isinstance(error, ChatException) and error.error_code in LOCAL_PERMANENT_CODES:
+    if is_local_rejection(error):
         return True
     return (isinstance(error, HttpError) and type(error.status_code) is int
             and 400 <= error.status_code < 500 and error.status_code not in (408, 429))
@@ -300,6 +314,10 @@ def _terminal_error(error, semantic):
     if not isinstance(error, Exception):
         raise error
     if isinstance(error, (RequestValidationError, ProviderAttemptControlError, PrivateOutputError)):
+        raise error
+    if is_local_rejection(error):
+        # Raised before dispatch, with no HTTP status: the caller gets the
+        # library's typed error, not a provider rejection.
         raise error
     if semantic:
         raise ProviderStreamInterrupted() from error

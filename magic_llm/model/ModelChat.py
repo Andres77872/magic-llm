@@ -19,9 +19,12 @@ class ModelChat:
 
     def __init__(self, system: str = None,
                  max_input_tokens: int = None,
-                 extra_args=None) -> None:
+                 extra_args=None,
+                 max_messages: int = None) -> None:
         self.messages = [{"role": "system", "content": system}] if system else []
         self.max_input_tokens = max_input_tokens
+        #: Most non-system messages a request carries (``get_messages``).
+        self.max_messages = max_messages
         self.extra_args = extra_args
         self._require_complete_context = False
         self._provider_payload_guard = None
@@ -67,7 +70,8 @@ class ModelChat:
         """Return observer history, projecting a detached copy when configured."""
         if self._observer_projection is None:
             return self
-        cloned = ModelChat(max_input_tokens=self.max_input_tokens, extra_args=deepcopy(self.extra_args))
+        cloned = ModelChat(max_input_tokens=self.max_input_tokens, extra_args=deepcopy(self.extra_args),
+                           max_messages=self.max_messages)
         cloned.messages = deepcopy(self.messages)
         result = self._observer_projection(cloned)
         if inspect.isawaitable(result):
@@ -213,12 +217,15 @@ class ModelChat:
         }
     }
 
-    def generic_chat(self, format: str = 'generic'):
+    def generic_chat(self, format: str = 'generic', messages: list[dict] | None = None):
         """
         Format the chat messages according to the specified format.
 
         Args:
             format: The format to use ('generic', 'titan', 'claude', 'llama2')
+            messages: The messages to format. By default, every stored
+                message; pass ``get_messages()`` to format what a request
+                sends (the history window applied, or its rejection raised).
 
         Returns:
             The formatted chat string
@@ -226,7 +233,7 @@ class ModelChat:
         Raises:
             ValueError: If an unsupported format is specified
         """
-        messages = self.get_messages()
+        messages = self.messages if messages is None else messages
 
         # Get the format template or raise an error for unsupported formats
         if format not in self.FORMAT_TEMPLATES:
@@ -265,8 +272,9 @@ class ModelChat:
         return template['separator'].join(formatted_messages) + template['suffix']
 
     def __str__(self):
-        return "\n".join([f"{message['role']}: {message['content']}" for message in self.get_messages()])
-        # return self.num_tokens_from_messages()
+        # Every stored message: rendering a chat never applies the request
+        # window, so it cannot fail when the chat does not fit a request.
+        return "\n".join(f"{message.get('role')}: {message.get('content')}" for message in self.messages)
 
     def _estimate_image_tokens(self, image_url: str) -> int:
         """
@@ -343,13 +351,47 @@ class ModelChat:
 
         return num_tokens + self.ASSISTANT_PRIME_TOKENS
 
+    @staticmethod
+    def _starts_turn(message: dict) -> bool:
+        """Whether *message* opens a turn: a user message that is not a tool result.
+
+        Anthropic ``tool_result`` blocks and Gemini ``functionResponse`` parts
+        travel in ``user`` messages, but they answer the assistant message
+        before them and belong to its turn.
+        """
+        if message.get('role') != 'user':
+            return False
+        content = message.get('content')
+        return not (isinstance(content, list) and any(
+            isinstance(part, dict) and (part.get('type') == 'tool_result' or 'functionResponse' in part)
+            for part in content))
+
+    @staticmethod
+    def _context_over_limit(message: str, error_code: str = "COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT"
+                            ) -> RequestValidationError:
+        return RequestValidationError(ChatException(message=message, error_code=error_code))
+
     def get_messages(self) -> list[dict]:
         """
-        Get messages while respecting token limits and preserving system messages.
-        System messages are always kept, other messages are truncated if needed.
+        Get the messages to send, within ``max_input_tokens`` and
+        ``max_messages`` when they are set.
+
+        ``max_input_tokens`` bounds the estimated tokens of the whole request.
+        ``max_messages`` bounds how many messages other than system messages
+        it carries. Over either limit, whole older turns are left out, oldest
+        first, and the turns that remain are contiguous. A turn is a user
+        message and every message after it up to the next user message, so
+        a tool call and its results always stay together. System messages
+        and the current turn (the last user message and everything after
+        it) are always sent: when they alone exceed a limit, the request is
+        rejected with ``RequestValidationError`` whose ``error_code`` is
+        ``COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT`` or
+        ``COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT``. No message is ever
+        shortened. With ``require_complete_context()`` nothing is left out:
+        any overflow is rejected with the same codes.
 
         Returns:
-            List of messages that fit within token limit
+            The messages to send, in their original order
         """
         if not self.messages:
             raise ChatException(
@@ -363,61 +405,66 @@ class ModelChat:
                 error_code='INVALID_TOKEN_LIMIT'
             )
 
-        if self.max_input_tokens is None:
-            return self.messages
-
-        total_tokens = self.num_tokens_from_messages()
-        if total_tokens <= self.max_input_tokens:
-            return self.messages
-
-        if self._require_complete_context:
-            raise RequestValidationError(ChatException(
-                message="Complete request context exceeds token limit",
-                error_code="COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT",
-            ))
-
-        system_tokens = 0
-        system_messages = []
-
-        for msg in self.messages:
-            if msg['role'] == 'system':
-                system_tokens += (len(from_openai(msg['content'])) +
-                                  len(from_openai(msg['role'])) +
-                                  self.TOKENS_PER_MESSAGE)
-                system_messages.append(msg)
-
-        if system_tokens > self.max_input_tokens:
+        if self.max_messages is not None and self.max_messages <= 0:
             raise ChatException(
-                message="System message exceeds token limit",
-                error_code='SYSTEM_MESSAGE_EXCEEDS_TOKEN_LIMIT'
+                message="Invalid message limit specified",
+                error_code='INVALID_MESSAGE_LIMIT'
             )
 
-        logger.info(
-            f'Messages exceed token limit. Truncating from {total_tokens} to '
-            f'{self.max_input_tokens} tokens (system tokens: {system_tokens})'
-        )
+        if self.max_input_tokens is None and self.max_messages is None:
+            return self.messages
 
-        # Build truncated message list
-        truncated_messages = []
-        current_tokens = system_tokens
+        messages = self.messages
+        # Messages the message limit counts: every message but system ones.
+        counted = [0 if message.get('role') == 'system' else 1 for message in messages]
+        over_tokens = (self.max_input_tokens is not None
+                       and self.num_tokens_from_messages() > self.max_input_tokens)
+        over_count = self.max_messages is not None and sum(counted) > self.max_messages
+        if not over_tokens and not over_count:
+            return messages
 
-        for msg in reversed(self.messages):
-            if msg['role'] in {'user', 'assistant'}:
-                msg_tokens = (
-                    self._count_content_tokens(msg['content']) +
-                    len(from_openai(msg['role'])) +
-                    self.TOKENS_PER_MESSAGE
-                )
+        if self._require_complete_context:
+            if over_tokens:
+                raise self._context_over_limit("Complete request context exceeds token limit")
+            raise self._context_over_limit("Complete request context exceeds message limit",
+                                           "COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT")
 
-                if current_tokens + msg_tokens + self.ASSISTANT_PRIME_TOKENS <= self.max_input_tokens:
-                    truncated_messages.append(msg)
-                    current_tokens += msg_tokens
-            else:
-                truncated_messages.append(msg)
+        # Same count as num_tokens_from_messages, one message at a time.
+        costs = ([self.num_tokens_from_messages([message]) - self.ASSISTANT_PRIME_TOKENS
+                  for message in messages] if self.max_input_tokens is not None
+                 else [0] * len(messages))
+        starts = [index for index, message in enumerate(messages) if self._starts_turn(message)]
+        current = starts[-1] if starts else 0
 
-        final_messages = truncated_messages[::-1]
-        logger.info(f'Messages truncated to {self.num_tokens_from_messages(final_messages)} tokens')
-        return final_messages
+        keep = {index for index, message in enumerate(messages)
+                if index >= current or message.get('role') == 'system'}
+        used = sum(costs[index] for index in keep) + self.ASSISTANT_PRIME_TOKENS
+        used_count = sum(counted[index] for index in keep)
+        if self.max_input_tokens is not None and used > self.max_input_tokens:
+            raise self._context_over_limit("System messages and the current turn exceed the token limit")
+        if self.max_messages is not None and used_count > self.max_messages:
+            raise self._context_over_limit("The current turn has more messages than the message limit",
+                                           "COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT")
+
+        # Older turns, newest first. Messages before the first user message
+        # count as one turn. Stop at the first turn that does not fit, so the
+        # window never skips a turn to keep an older one.
+        edges = sorted({0, *(start for start in starts if start < current)}) + [current]
+        for begin, end in reversed(list(zip(edges, edges[1:]))):
+            turn = [index for index in range(begin, end) if index not in keep]
+            cost = sum(costs[index] for index in turn)
+            count = sum(counted[index] for index in turn)
+            if ((self.max_input_tokens is not None and used + cost > self.max_input_tokens)
+                    or (self.max_messages is not None and used_count + count > self.max_messages)):
+                break
+            keep.update(turn)
+            used += cost
+            used_count += count
+
+        logger.info('Messages exceed the history window (max_input_tokens=%s, max_messages=%s); '
+                    'older turns left out, sending %d of %d messages',
+                    self.max_input_tokens, self.max_messages, len(keep), len(messages))
+        return [messages[index] for index in sorted(keep)]
 
     def add_tool_result(
         self,

@@ -418,6 +418,26 @@ async def test_native_result_batches_restore_complete_with_provider_metadata(str
 
 
 @pytest.mark.parametrize('stream', [False, True])
+async def test_tool_call_extra_content_stays_on_the_recorded_call(stream):
+    async def noop():
+        return 'complete'
+
+    signed = tool('signed', 'noop')
+    signed['extra_content'] = {'google': {'thought_signature': 'opaque'}}
+    provider = Provider([answer(calls=[signed, tool('plain', 'noop')]), answer()])
+    provider.engine = 'google'
+    loop = loop_for(provider, tools=[noop])
+    await execute(loop, stream, user_input='task')
+    recorded = next(message for message in loop.checkpoint.messages if message.get('tool_calls'))
+    first, second = recorded['tool_calls']
+    assert first['extra_content'] == {'google': {'thought_signature': 'opaque'}}
+    assert 'extra_content' not in second
+    # The next provider call gets the call as the model made it.
+    sent = next(message for message in provider.requests[1][0] if message.get('tool_calls'))
+    assert sent['tool_calls'][0]['extra_content'] == {'google': {'thought_signature': 'opaque'}}
+
+
+@pytest.mark.parametrize('stream', [False, True])
 async def test_empty_candidate_preserves_replay_carrier(stream):
     provider = Provider([answer('', responses_output=[{'type': 'reasoning', 'id': 'opaque'}],
                                gemini_parts=[{'thoughtSignature': 'signed'}])])

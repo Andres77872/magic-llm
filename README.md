@@ -140,8 +140,8 @@ client = MagicLLM(
 ## Key gotchas
 
 - **Official OpenAI token argument:** on the Chat Completions path for `api.openai.com` only, `max_tokens` is transformed into `max_completion_tokens`. If both are supplied, `max_completion_tokens` wins and `max_tokens` is removed. Other OpenAI-compatible endpoints keep `max_tokens` unchanged. With `endpoint="responses"`, the value is sent as `max_output_tokens`.
-- **Azure is speech-only:** `generate`, `stream_generate`, `async_generate`, and `async_stream_generate` fail for `engine='azure'` without retrying. Without a fallback they raise `ChatException` (`STREAM_GENERATION_ERROR`).
-- **Retries depend on the error:** transient failures are retried up to `retries` times (default 3). Unsupported images and Azure chat fail after one attempt but still reach a `fallback`, and HTTP 4xx rejections (except 408 and 429) raise immediately. See [retries](docs/usage/error-handling.md#retries).
+- **Azure is speech-only:** `generate`, `stream_generate`, `async_generate`, and `async_stream_generate` fail for `engine='azure'` without retrying. Without a fallback they raise `ChatException` (`GENERATION_ERROR`, or `STREAM_GENERATION_ERROR` for the stream calls).
+- **Retries depend on the error:** transient failures are retried up to `retries` times (default 3). Unsupported images and Azure chat fail after one attempt but still reach a `fallback`, and HTTP 4xx rejections (except 408 and 429) raise immediately. A stream that already yielded response data is never retried or sent to the fallback: it raises `PROVIDER_STREAM_INTERRUPTED`. See [retries](docs/usage/error-handling.md#retries).
 - **Embeddings are OpenAI-family only:** `embedding()` on any other engine returns `None` instead of raising.
 - **Audio support is provider/method-specific:** unsupported TTS/STT paths fail fast instead of returning `None`; see `docs/usage/audio.md` for the sync/async matrix and STT upload metadata requirements.
 - **No core image generation:** Magic LLM supports vision/image input for compatible chat models, not text-to-image output generation.

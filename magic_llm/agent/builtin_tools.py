@@ -9,6 +9,14 @@ from typing import Any, Callable
 
 TODO_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
 TODO_PRIORITIES = {"high", "medium", "low"}
+# Both limits protect the model's context window: every todowrite and
+# todoread result returns the whole list to the model, and each result stays
+# in the conversation. At most 100 items of 2000 characters
+# keep one result near 200,000 characters (about 50,000 tokens). A list over
+# either limit is rejected with a ValueError the model reads as the tool's
+# error (the schema's maxItems/maxLength state the same numbers); nothing is
+# ever cut. A host that needs other limits supplies its own todo tools
+# (``builtin_todo_tools=False``).
 MAX_TODO_ITEMS = 100
 MAX_TODO_CONTENT_LENGTH = 2000
 TODO_TOOL_NAMES = {"todowrite", "todoread"}
@@ -47,7 +55,8 @@ def _validate_todos(todos: Any) -> list[TodoItem]:
         raise ValueError("todos must be an array")
 
     if len(todos) > MAX_TODO_ITEMS:
-        raise ValueError(f"todos may contain at most {MAX_TODO_ITEMS} items")
+        raise ValueError(f"todos has {len(todos)} items; it may contain at most {MAX_TODO_ITEMS}. "
+                         "Merge or remove items and write the list again")
 
     validated: list[TodoItem] = []
     seen_ids: set[int] = set()
@@ -79,7 +88,8 @@ def _validate_todos(todos: Any) -> list[TodoItem]:
             raise ValueError(f"todo at index {index} content must be a non-empty string")
 
         if len(content) > MAX_TODO_CONTENT_LENGTH:
-            raise ValueError(f"todo content exceeds {MAX_TODO_CONTENT_LENGTH} characters")
+            raise ValueError(f"todo at index {index} content has {len(content)} characters; "
+                             f"it may have at most {MAX_TODO_CONTENT_LENGTH}. Shorten it")
 
         status = item["status"]
         if not isinstance(status, str) or status not in TODO_STATUSES:

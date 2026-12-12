@@ -60,6 +60,7 @@ def _usage(response):
         cached_tokens_read=(usage.get('input_tokens_details') or {}).get('cached_tokens'),
         reasoning_tokens=(usage.get('output_tokens_details') or {}).get('reasoning_tokens'),
         provider_request_id=response.get('id'), service_tier=response.get('service_tier'),
+        provider_usage=usage or None,
     )
 
 
@@ -73,6 +74,13 @@ def _finish_reason(response):
     if any(item.get('type') == 'function_call' for item in response.get('output') or []):
         return 'tool_calls'
     return 'stop'
+
+
+def _native_finish_reason(response):
+    """What the Responses API said: ``incomplete_details.reason`` or the ``status``."""
+    if response.get('status') == 'incomplete':
+        return (response.get('incomplete_details') or {}).get('reason') or 'incomplete'
+    return response.get('status')
 
 
 class OpenAIResponsesAdapter:
@@ -147,9 +155,15 @@ class OpenAIResponsesAdapter:
 
     def transform_response(self, raw):
         finish = _finish_reason(raw)
-        text, refusal, annotations, calls = [], [], [], []
+        text, refusal, annotations, calls, reasoning = [], [], [], [], []
         for item in raw.get('output') or []:
-            if item.get('type') == 'message':
+            if item.get('type') == 'reasoning':
+                # The same text the stream sends as reasoning_summary_text and
+                # reasoning_text deltas, in the same order.
+                for part in (item.get('summary') or []) + (item.get('content') or []):
+                    if part.get('type') in {'summary_text', 'reasoning_text'}:
+                        reasoning.append(part.get('text') or '')
+            elif item.get('type') == 'message':
                 for part in item.get('content') or []:
                     if part.get('type') == 'output_text':
                         text.append(part.get('text', ''))
@@ -165,8 +179,8 @@ class OpenAIResponsesAdapter:
             choices=[{'index': 0, 'finish_reason': finish, 'message': {
                 'role': 'assistant', 'content': ''.join(text) or None,
                 'tool_calls': calls or None, 'refusal': ''.join(refusal) or None,
-                'annotations': annotations,
-            }}], usage=_usage(raw), provider_request_id=raw['id'],
+                'annotations': annotations, 'reasoning_content': ''.join(reasoning) or None,
+            }, 'native_finish_reason': _native_finish_reason(raw)}], usage=_usage(raw), provider_request_id=raw['id'],
             service_tier=raw.get('service_tier'), responses_output=deepcopy(raw.get('output') or []),
         )
 
@@ -184,7 +198,7 @@ class OpenAIResponsesAdapter:
         if kind in {'error', 'response.failed'}:
             error = response.get('error') or raw.get('error') or raw
             raise HttpError('Provider stream failed', response_content=json.dumps({'error': error}).encode())
-        delta, finish, usage, output = {}, None, None, None
+        delta, finish, native, usage, output = {}, None, None, None, None
         if kind == 'response.output_text.delta':
             delta['content'] = raw['delta']
         elif kind == 'response.refusal.delta':
@@ -203,6 +217,7 @@ class OpenAIResponsesAdapter:
             if kind == 'response.incomplete' and context.get('has_tool_calls'):
                 raise ValueError('Responses ended with incomplete tool calls; increase max_output_tokens')
             finish = _finish_reason(response)
+            native = _native_finish_reason(response)
             usage = _usage(response)
             output = deepcopy(response.get('output') or [])
             context['terminal'] = True
@@ -213,6 +228,7 @@ class OpenAIResponsesAdapter:
         return ChatCompletionModel(
             id=context.get('id') or raw.get('response_id') or '',
             model=context.get('model') or self.provider.model,
-            created=context.get('created'), choices=[{'index': 0, 'delta': delta, 'finish_reason': finish}],
+            created=context.get('created'),
+            choices=[{'index': 0, 'delta': delta, 'finish_reason': finish, 'native_finish_reason': native}],
             usage=usage, responses_output=output,
         )
