@@ -114,7 +114,7 @@ class TestDeepseekProcessChunk:
         if result.usage.prompt_tokens_details:
             assert result.usage.prompt_tokens_details.cached_tokens is None
 
-    def test_empty_choices_skipped(self):
+    def test_a_usage_frame_without_choices_keeps_its_usage(self):
         chunk = (
             'data: {"id":"chat-1","model":"deepseek","choices":[],'
             '"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n'
@@ -122,7 +122,13 @@ class TestDeepseekProcessChunk:
 
         result = self.provider.process_chunk(chunk)
 
-        assert result is None
+        assert result.usage.total_tokens == 8
+        assert result.choices[0].delta.content == ''
+
+    def test_empty_choices_without_usage_skipped(self):
+        chunk = 'data: {"id":"chat-1","model":"deepseek","choices":[],"usage":null}\n\n'
+
+        assert self.provider.process_chunk(chunk) is None
 
     def test_no_usage_field(self):
         """Chunk without usage field still processes content."""

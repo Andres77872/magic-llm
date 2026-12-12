@@ -17,6 +17,7 @@ from magic_llm import MagicLLM
 from magic_llm.model import ModelChat
 from magic_llm.agent.agent_loop import AgentLoop
 from magic_llm.agent.types import AgentBudget
+from magic_llm.engine.tooling import append_tool_results, extract_tool_calls, map_request_tools
 
 # All tests in this file require live provider access
 pytestmark = pytest.mark.provider_functional
@@ -45,18 +46,14 @@ class TestGeminiNativeToolCallingE2E:
         google_keys.pop("engine", None)
         client = MagicLLM(engine="google", model=MODEL, **google_keys)
 
-        from magic_llm.agent.adapters import GeminiToolAdapter
-        from magic_llm.agent.types import ToolResult, CanonicalToolCall
-        import json
-
-        adapter = GeminiToolAdapter()
+        from magic_llm.agent.types import ToolResult
 
         # --- Turn 1: Force tool call ---
         chat = ModelChat()
         chat.add_user_message(
             "What is the favorite color of Alice? Use the get_favorite_color tool."
         )
-        tool_defs = adapter.serialize_tool_defs([get_favorite_color])
+        tool_defs = map_request_tools("google", [get_favorite_color], None).tools
 
         response1 = client.llm.generate(
             chat,
@@ -65,7 +62,7 @@ class TestGeminiNativeToolCallingE2E:
         )
 
         # Validate tool call was emitted
-        tool_calls = adapter.deserialize_tool_calls(response1)
+        tool_calls = extract_tool_calls(response1)
         assert len(tool_calls) == 1, f"Expected 1 tool call, got {len(tool_calls)}"
         assert tool_calls[0].name == "get_favorite_color"
         assert "person" in tool_calls[0].arguments
@@ -97,7 +94,7 @@ class TestGeminiNativeToolCallingE2E:
         ]
 
         # --- Inject tool result ---
-        adapter.serialize_tool_results(results, chat)
+        append_tool_results("google", chat, results)
 
         # --- Turn 2: Get final text (auto, no forced tool call) ---
         response2 = client.llm.generate(
@@ -131,10 +128,7 @@ class TestGeminiNativeToolCallingE2E:
         chat.add_user_message("What is the favorite color of Bob?")
 
         # First call: should return a tool call
-        from magic_llm.agent.adapters import GeminiToolAdapter
-
-        adapter = GeminiToolAdapter()
-        tool_defs = adapter.serialize_tool_defs([get_favorite_color])
+        tool_defs = map_request_tools("google", [get_favorite_color], None).tools
 
         response = client.llm.generate(
             chat,

@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from magic_llm.exception.ChatException import ToolOutputLimitError
 from magic_llm.util.python_executor import PythonExecutor
 
 
@@ -44,10 +45,59 @@ async def test_async_python_timeout_or_cancel_reaps_owned_subprocess(tmp_path,ca
 
 
 @pytest.mark.asyncio
-async def test_async_python_parallel_output_and_truncation_are_isolated():
+async def test_async_python_parallel_output_and_output_limit_are_isolated():
     executor=PythonExecutor(max_output_chars=4)
-    outputs=await asyncio.gather(executor.execute_async('print("abcdef")'),executor.execute_async('print(12)'))
-    assert outputs==['abcd\n... [truncated 3 chars]','12\n']
+    outputs=await asyncio.gather(executor.execute_async('print("abcdef")'),executor.execute_async('print(12)'),
+                                 return_exceptions=True)
+    assert isinstance(outputs[0],ToolOutputLimitError)
+    assert (outputs[0].output_chars,outputs[0].limit_chars)==(7,4)
+    assert outputs[1]=='12\n'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode',['subprocess','restricted_builtins','in_process'])
+async def test_python_output_over_its_limit_is_an_error_never_a_cut(mode):
+    executor=PythonExecutor(safety_mode=mode,max_output_chars=50)
+    with pytest.raises(ToolOutputLimitError,match='1001 characters, over its 50-character limit'):
+        await executor.execute_async('print("x" * 1000)')
+    # The synchronous call keeps its JSON-error contract, with the sizes.
+    error=json.loads(executor('print("x" * 1000)'))
+    assert (error['type'],error['output_chars'],error['limit_chars'])==('ToolOutputLimitError',1001,50)
+    assert 'x'*20 not in error['error']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode',['subprocess','in_process'])
+async def test_python_preview_is_labelled_with_sizes_and_fits_the_limit(mode):
+    executor=PythonExecutor(safety_mode=mode,max_output_chars=300,output_limit='preview')
+    code='print("HEAD" + "-" * 1000 + "TAIL")'
+    for preview in (await executor.execute_async(code),executor(code)):
+        assert len(preview)<=300
+        assert preview.startswith('[Output preview: the output is 1009 characters, over the 300-character limit.')
+        assert 'HEAD' in preview and 'TAIL' in preview
+        left_out=int(preview.split('[... ')[1].split(' characters left out')[0])
+        shown=preview.split(']\n',1)[1].split('\n[... ')[0]+preview.rsplit('...]\n',1)[1]
+        assert left_out+len(shown)==1009
+    # Too small for any preview: the error, not a cut.
+    with pytest.raises(ToolOutputLimitError):
+        await PythonExecutor(safety_mode=mode,max_output_chars=40,output_limit='preview').execute_async(code)
+
+
+def test_python_output_limit_mode_is_validated():
+    with pytest.raises(ValueError):
+        PythonExecutor(output_limit='truncate')
+
+
+@pytest.mark.asyncio
+async def test_a_tool_output_limit_error_is_a_flagged_tool_result():
+    from magic_llm.agent.tool_executor import ToolExecutor
+    from magic_llm.agent.types import CanonicalToolCall
+    tools=ToolExecutor()
+    tools.register('execute_python',PythonExecutor(max_output_chars=50).execute_async)
+    result=await tools.execute_async(CanonicalToolCall('c','execute_python',{'code':'print("x" * 1000)'}))
+    assert result.is_error and result.error_type=='ToolOutputLimitError'
+    assert (result.output_limit_exceeded,result.output_chars,result.output_limit_chars)==(True,1001,50)
+    assert json.loads(result.content)['limit_chars']==50
 
 
 @pytest.mark.asyncio

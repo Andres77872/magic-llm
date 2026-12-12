@@ -40,11 +40,30 @@ The `base_url` hostname selects a provider adapter. The match is exact, so subdo
 | Together | `api.together.xyz` | No | Sync + async | No | `together` |
 | Any other host | none | No | Async, unverified (see below) | No | By host (xAI, Cerebras, Hyperbolic, Nebius, Novita, Parasail, Perplexity), else generic `openai` |
 
-Every adapter supports chat, streaming, async chat, async streaming, and tool calling. Tools are passed through in the OpenAI format, and the provider decides whether the model accepts them.
+Every adapter supports chat, streaming, async chat, async streaming, and tool calling. Tools are passed through in the OpenAI format, and the provider decides whether the model accepts them. The one exception is a forced `tool_choice` on the Claude models that reject it, described under [OpenRouter](#openrouter).
 
 "No" in the vision, TTS, or STT columns means the call is rejected before any request is sent; see [unsupported-feature errors](index.md#unsupported-feature-errors).
 
+`finish_reason` is one of `stop`, `length`, `tool_calls` and `content_filter`; the provider's value is kept as `native_finish_reason` (OpenRouter sends its own, which is kept). `function_call` becomes `tool_calls` and Mistral's `model_length` becomes `length`. A value that says the generation failed (`error`; DeepSeek's `insufficient_system_resource` and `aborted`) raises an `HttpError` classified as unavailable. `usage.provider_usage` is the provider's `usage` object as sent.
+
+SambaNova streams ask for usage with `stream_options: {"include_usage": true}` ([SambaNova chat completions](https://docs.sambanova.ai/docs/api-reference/chat-completions/create-chat-based-completion)); `stream_options` you pass are kept. DeepSeek streams ask for it the same way and keep the `usage` of the frame that carries it, also when that frame has no choices; without `include_usage` DeepSeek sends no usage on a stream ([DeepSeek chat completion](https://api-docs.deepseek.com/api/create-chat-completion)). DeepSeek's `prompt_cache_hit_tokens` is reported as `prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens` as `reasoning_tokens`; SSE keep-alive lines are skipped. DeepInfra requests go through the common OpenAI-compatible path.
+
 For hosts without a dedicated adapter, `async_audio_speech()` posts the request to `{base_url}/audio/speech` and returns the response bytes. The adapter reports `supports_tts_async = False` for these hosts because the endpoint is unverified, so check that your provider serves this route before relying on it.
+
+## OpenRouter
+
+**Forced tool choice on Claude models.** OpenRouter passes `tool_choice: "required"` and a named function through to Anthropic. Claude Opus 5.5, Sonnet 5.5, Fable 5.1, Fable 5.2, Mythos 5.1, and Mythos 5.2 reject both with a 400, and OpenRouter's advice is to send `auto` ([Claude 5.5 migration guide](https://openrouter.ai/docs/cookbook/evaluate-and-optimize/model-migrations/claude-5-5), checked 2026-12-11). For these models, for example `anthropic/claude-sonnet-5.5`, Magic LLM sends `tool_choice: "auto"` and reports the change the same way as on the [Anthropic engine](anthropic.md#forced-tool-choice), with the values in Chat Completions form:
+
+```python
+{"option": "tool_choice", "requested": "required", "sent": "auto",
+ "reason": "model_rejects_forced_tool_use"}
+```
+
+The rule follows the model, so it also applies on other OpenAI-compatible hosts and with `endpoint="responses"`. Aliases such as `~anthropic/claude-sonnet-latest` name no fixed model and keep the value you pass. Other models, including `anthropic/claude-haiku-5.5`, keep it too.
+
+**`reasoning_config` and raw reasoning options.** `reasoning_config` sets the request's reasoning: it is sent as `reasoning.effort` or `reasoning.max_tokens`, replaces a `reasoning_effort` given to the constructor or the call, and replaces the `effort` / `max_tokens` of a raw `reasoning` object while keeping its other fields. Raw options that OpenRouter would reject are refused before the request with `RequestOptionsError` (`INVALID_REQUEST_OPTIONS`): a `reasoning_effort` that differs from `reasoning.effort`, and an effort together with `reasoning.max_tokens` ([API reference](https://openrouter.ai/docs/api-reference/chat-completion)).
+
+**Turning reasoning off.** Magic LLM sends `reasoning_effort="none"` as `reasoning_effort: "none"`, and `reasoning_config=ReasoningConfig(effort="none")` as `reasoning: {"effort": "none"}`. It does not rewrite either one. OpenRouter documents `reasoning_effort` as shorthand for `reasoning.effort`, where `"none"` disables reasoning ([API reference](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request), [reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)). For Claude Haiku 5.5, `effort: "none"` and `reasoning: {"enabled": false}` both become `thinking: {"type": "disabled"}`, which Anthropic accepts at effort `high` or below. Claude Opus 5.5 and Sonnet 5.5 have mandatory reasoning, and OpenRouter returns a 400 for either form (migration guide above). Its models endpoint marks such models with `reasoning.mandatory: true`.
 
 ## Critical `max_tokens` behavior
 

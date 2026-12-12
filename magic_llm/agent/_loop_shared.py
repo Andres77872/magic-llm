@@ -51,6 +51,42 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# ─── Provider options of a loop ────────────────────────────────────────────────
+
+#: Arguments of ``run()``/``stream()`` and loop settings that only the other
+#: loop has. Given to a loop constructor they would be sent to the provider as
+#: request fields, so they are refused.
+LOOP_ARGUMENT_NAMES = frozenset({
+    'user_input', 'system_prompt', 'extra_messages', 'initial_chat', 'continuation',
+    'max_iterations', 'task_executor', 'heartbeat_cb', 'control_clock',
+    'messages', 'chat', 'stream',
+})
+
+
+def provider_options(loop_name: str, options: dict[str, Any]) -> dict[str, Any]:
+    """Check the extra keyword arguments a loop sends with every model call.
+
+    They are request options (``model``, ``temperature``,
+    ``reasoning_effort``...): a name in ``LOOP_ARGUMENT_NAMES`` and a value
+    that is not JSON data raise ``TypeError``. ``structured_output`` and
+    ``reasoning_config`` are exempt; the engines convert them.
+    """
+    from magic_llm.output_controls import OUTPUT_CONTROL_OPTIONS
+
+    misplaced = sorted(LOOP_ARGUMENT_NAMES & options.keys())
+    if misplaced:
+        raise TypeError(f"{loop_name}() got {', '.join(map(repr, misplaced))}: not a provider "
+                        "option; pass it to the argument of that name instead")
+    for name, value in options.items():
+        if name in OUTPUT_CONTROL_OPTIONS:
+            continue
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise TypeError(f"{loop_name}() option {name!r} is sent in every provider request "
+                            "and must be JSON data") from error
+    return options
+
 # ─── Global Depth ContextVar ───────────────────────────────────────────────────
 # Tracks total nesting depth across all task IDs (safety cap for unbounded nesting).
 # Independent from TASK_DEPTH (per-task-id tracking) in task_executor.py.
@@ -253,6 +289,7 @@ def _clone_chat(chat: ModelChat) -> ModelChat:
         system=None,
         max_input_tokens=chat.max_input_tokens,
         extra_args=copy.deepcopy(chat.extra_args),
+        max_messages=getattr(chat, 'max_messages', None),
     )
     cloned.messages = copy.deepcopy(chat.messages)
     if chat.complete_context_required:

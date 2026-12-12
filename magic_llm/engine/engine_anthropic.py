@@ -9,8 +9,13 @@ from typing import Dict, Any, Tuple, Optional
 
 from magic_llm.engine.base_chat import BaseChat
 from magic_llm.engine._usage_factory import usage_from_anthropic_usage
+from magic_llm.engine.request_adjustments import (
+    adapt_forced_tool_choice, annotate_chunk, annotate_response, collect_request_adjustments,
+)
 from magic_llm.engine.tooling import AnthropicStreamState, map_request_tools
+from magic_llm.exception.ChatException import ChatException, ProviderProtocolError, RequestOptionsError
 from magic_llm.model import ModelChat, ModelChatResponse
+from magic_llm.output_controls import OUTPUT_CONTROL_OPTIONS, anthropic_output_format, pop_output_controls
 
 logger = logging.getLogger(__name__)
 from magic_llm.model.ModelChatStream import (
@@ -19,14 +24,14 @@ from magic_llm.model.ModelChatStream import (
     ChoiceModel,
     DeltaModel,
 )
-from magic_llm.util.http import AsyncHttpClient, HttpClient
+from magic_llm.util.http import AsyncHttpClient, HttpClient, HttpError
 from magic_llm.util.response_mapping import (
     ANTHROPIC_FINISH_REASON_MAP,
-    map_finish_reason,
     build_response,
     build_stream_chunk,
     build_tool_call,
     build_stream_tool_call,
+    finish_reason_pair,
 )
 
 
@@ -85,6 +90,97 @@ def _dump_payload_full(provider: "EngineAnthropic", data: dict) -> str:
     return json.dumps(payload, default=str)
 
 
+#: HTTP status the Messages API documents for each error ``type``; a stream
+#: reports its failure as an ``error`` event after the 200.
+ANTHROPIC_ERROR_STATUS = {
+    'invalid_request_error': 400, 'authentication_error': 401, 'billing_error': 402,
+    'permission_error': 403, 'not_found_error': 404, 'conflict_error': 409,
+    'request_too_large': 413, 'rate_limit_error': 429, 'api_error': 500,
+    'timeout_error': 504, 'overloaded_error': 529,
+}
+
+THINKING_BLOCKS = frozenset({'thinking', 'redacted_thinking'})
+
+#: Roles sent as the top-level ``system`` prompt.
+SYSTEM_ROLES = frozenset({'system', 'developer'})
+
+
+def _system_text(message: dict) -> str:
+    """A system message's text: a string, or its text parts in order."""
+    content = message.get('content')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(isinstance(part, dict) and part.get('type') == 'text'
+                                         for part in content):
+        return '\n\n'.join(part.get('text') or '' for part in content)
+    raise RequestOptionsError(f"A {message.get('role')} message must be text: the Messages API "
+                              'takes the system prompt as text')
+
+#: ``ToolCall.provider_metadata`` key holding the native content blocks
+#: (thinking, redacted_thinking, text) that came before that tool_use block.
+#: With extended thinking, the assistant turn that called a tool must be sent
+#: back with its thinking blocks complete, unmodified and in order.
+REPLAY_KEY = 'anthropic_blocks'
+
+
+def _replay_metadata(blocks: list[dict], thinking_seen: bool) -> dict | None:
+    if thinking_seen and blocks:
+        return {REPLAY_KEY: copy.deepcopy(blocks)}
+    return None
+
+
+def _finished_block(context: dict) -> dict | None:
+    """A streamed thinking, redacted_thinking or text block, rebuilt from its deltas."""
+    block = context.get('block', {})
+    kind = block.get('type')
+    if kind == 'thinking':
+        return {'type': 'thinking', 'thinking': context['thinking'], 'signature': context['signature']}
+    if kind == 'redacted_thinking':
+        return copy.deepcopy(block)
+    if kind == 'text':
+        return {'type': 'text', 'text': context['text']}
+    return None
+
+
+def _tool_use_block(call: dict) -> dict:
+    function = call['function']
+    arguments = function.get('arguments', '{}')
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments or '{}')
+    return {'type': 'tool_use', 'id': call['id'], 'name': function['name'], 'input': arguments}
+
+
+def _tool_turn_blocks(own_parts: list[dict], calls: list[dict]) -> list[dict]:
+    """Content of an assistant message that called tools.
+
+    Without replay metadata: the message's own parts, then one tool_use per
+    call. With it: each call's preceding native blocks, then its tool_use,
+    which reproduces the original turn. If the message text no longer starts
+    with the recorded text, the thinking blocks are still sent unmodified and
+    the message's own text takes the place of the recorded text blocks.
+    """
+    preceding = [(call.get('provider_metadata') or {}).get(REPLAY_KEY) or [] for call in calls]
+    if not any(preceding):
+        return own_parts + [_tool_use_block(call) for call in calls]
+    recorded_text = ''.join(block.get('text', '') for blocks in preceding for block in blocks
+                            if block.get('type') == 'text')
+    own_text = ''.join(part.get('text', '') for part in own_parts if part.get('type') == 'text')
+    keep_recorded = (all(part.get('type') == 'text' for part in own_parts)
+                     and own_text.startswith(recorded_text))
+    result: list[dict] = []
+    for index, (call, blocks) in enumerate(zip(calls, preceding)):
+        blocks = copy.deepcopy(blocks)
+        if not keep_recorded:
+            blocks = [block for block in blocks if block.get('type') in THINKING_BLOCKS]
+            if index == 0:
+                blocks += own_parts
+        result.extend(blocks)
+        result.append(_tool_use_block(call))
+    if keep_recorded and own_text[len(recorded_text):]:
+        result.append({'type': 'text', 'text': own_text[len(recorded_text):]})
+    return result
+
+
 class EngineAnthropic(BaseChat):
     engine = 'anthropic'
 
@@ -97,66 +193,102 @@ class EngineAnthropic(BaseChat):
 
     def prepare_chunk(self, event: dict, idx, usage, state: AnthropicStreamState | None = None):
         state = state or AnthropicStreamState()
+        if event['type'] == 'error':
+            # A failure after the 200 arrives as an ``error`` event; its type
+            # maps to the status the API documents for that error.
+            error_type = (event.get('error') or {}).get('type')
+            raise HttpError('Provider stream failed', status_code=ANTHROPIC_ERROR_STATUS.get(error_type),
+                            response_content=json.dumps(event).encode())
         if event['type'] == 'message_start':
             idx = event['message']['id']
-            meta = event['message']['usage']
-            usage = usage_from_anthropic_usage(meta, provider_request_id=idx)
+            state.raw_usage = dict(event['message'].get('usage') or {})
+            usage = usage_from_anthropic_usage(state.raw_usage, provider_request_id=idx)
             return None, idx, usage
 
         # Map Anthropic stop_reason to OpenAI-style finish_reason and persist it
         finish_reason = event.get('delta', {}).get('stop_reason', None)
         if finish_reason:
-            state.finish_reason = map_finish_reason(
-                finish_reason,
-                ANTHROPIC_FINISH_REASON_MAP,
-                default=finish_reason
-            )
+            state.finish_reason, state.native_finish_reason = finish_reason_pair(
+                finish_reason, ANTHROPIC_FINISH_REASON_MAP)
 
         # Debug helper (disabled to avoid noisy output)
         # print('event:', event)
 
         if event['type'] == 'message_delta':
-            meta = event['usage']
-            usage.completion_tokens = meta['output_tokens']
-            # message_delta output_tokens is typically cumulative; recompute total
-            usage.total_tokens = (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
+            # "The token counts shown in the usage field of the message_delta
+            # event are cumulative" and may update input and cache counts too
+            # (https://platform.claude.com/docs/en/build-with-claude/streaming).
+            # A null count leaves the earlier report in place.
+            state.raw_usage = {**state.raw_usage, **{key: value for key, value in
+                                                     (event.get('usage') or {}).items()
+                                                     if value is not None}}
+            reported = usage_from_anthropic_usage(state.raw_usage, provider_request_id=idx)
+            if usage is None:
+                usage = reported
+            else:
+                # Chunks already handed out share this object: update it.
+                for name in type(reported).model_fields:
+                    setattr(usage, name, getattr(reported, name))
             return None, idx, usage
         # Capture final stop reason if provided on message_stop events
         if event['type'] == 'message_stop':
+            state.stopped = True
             sr = event.get('message', {}).get('stop_reason') or event.get('stop_reason')
             if sr:
-                state.finish_reason = map_finish_reason(
-                    sr,
-                    ANTHROPIC_FINISH_REASON_MAP,
-                    default=sr
-                )
+                state.finish_reason, state.native_finish_reason = finish_reason_pair(
+                    sr, ANTHROPIC_FINISH_REASON_MAP)
             return None, idx, usage
         # Track start/stop of content blocks to properly handle tool_use
         if event['type'] == 'content_block_start':
             # Save the content block context by its stream index
             # Example for tool use: {"type":"tool_use","id":"toolu_...","name":"get_weather","input":{}}
-            state.active_blocks[event['index']] = {
-                'block': event.get('content_block', {}),
-                'args': ''  # accumulate partial_json for tool_use
-            }
             block = event.get('content_block', {})
+            state.active_blocks[event['index']] = {
+                'block': block,
+                'args': '',  # accumulate partial_json for tool_use
+                'text': block.get('text') or '',
+                'thinking': block.get('thinking') or '',
+                'signature': block.get('signature') or '',
+            }
             if block.get('type') == 'tool_use':
                 call = build_stream_tool_call(id=block.get('id'), name=block.get('name'),
                     arguments=json.dumps(block['input']) if block.get('input') else '')
                 call.index = event['index']
+                state.thinking_seen = state.thinking_seen or any(
+                    b.get('type') in THINKING_BLOCKS for b in state.pending_blocks)
+                call.provider_metadata = _replay_metadata(state.pending_blocks, state.thinking_seen)
+                state.pending_blocks = []
                 return build_stream_chunk(id=idx, model=self.model, content='',
                     tool_calls=[call], usage=usage), idx, usage
             return None, idx, usage
         if event['type'] == 'content_block_stop':
-            # Cleanup finished block
-            state.active_blocks.pop(event['index'], None)
+            context = state.active_blocks.pop(event['index'], None) or {}
+            finished = _finished_block(context)
+            if finished is not None:
+                state.pending_blocks.append(finished)
             return None, idx, usage
         if event['type'] == 'content_block_delta':
             d = event.get('delta', {})
             d_type = d.get('type')
+            block_ctx = state.active_blocks.get(event['index'])
+
+            if d_type == 'thinking_delta':
+                piece = d.get('thinking') or ''
+                if block_ctx is not None:
+                    block_ctx['thinking'] += piece
+                if not piece:
+                    return None, idx, usage
+                return build_stream_chunk(id=idx, model=self.model, content='', usage=usage,
+                                          reasoning_content=piece), idx, usage
+            if d_type == 'signature_delta':
+                if block_ctx is not None:
+                    block_ctx['signature'] += d.get('signature') or ''
+                return None, idx, usage
 
             # Text delta (normal content)
             if 'text' in d:
+                if block_ctx is not None:
+                    block_ctx['text'] += d.get('text') or ''
                 model = build_stream_chunk(
                     id=idx,
                     model=self.model,
@@ -216,6 +348,7 @@ class EngineAnthropic(BaseChat):
         # ------------------------------------------------------------------ #
         use_cache = kwargs.pop('use_cache', True)
         stream_mode = kwargs.pop('stream', False)
+        structured_output, reasoning_config = pop_output_controls(kwargs, self.kwargs)
 
         headers = {
             "Content-Type": "application/json",
@@ -242,9 +375,12 @@ class EngineAnthropic(BaseChat):
         # Extract optional pre-amble (1st `system` message)
         # ------------------------------------------------------------------ #
         messages = copy.deepcopy(chat.get_messages())
-        system_parts = [msg.get("content", "") for msg in messages if msg.get("role") == "system"]
-        preamble = "\n\n".join(str(part) for part in system_parts) if system_parts else None
-        messages = [msg for msg in messages if msg.get("role") != "system"]
+        # The Messages API has no system turn inside ``messages``: every
+        # system message, wherever it is, and ``developer`` (the newer name
+        # of the same role) goes to the top-level ``system``, in order.
+        system_parts = [_system_text(msg) for msg in messages if msg.get("role") in SYSTEM_ROLES]
+        preamble = "\n\n".join(system_parts) if system_parts else None
+        messages = [msg for msg in messages if msg.get("role") not in SYSTEM_ROLES]
 
         # ------------------------------------------------------------------ #
         # Normalise message contents
@@ -252,14 +388,14 @@ class EngineAnthropic(BaseChat):
         anthropic_chat: list[dict] = []
 
         for msg in messages:
-            raw_content = msg["content"]
+            # ``content`` may be left out of an assistant message that calls tools.
+            raw_content = msg.get("content")
 
             # ----- content is None (tool-call-only assistant message) ----- #
             if raw_content is None:
-                # Assistant messages with only tool_calls have content=None.
-                # Anthropic requires a non-null content array; use an empty
-                # text part to satisfy the API contract.
-                parts = [{"type": "text", "text": ""}]
+                # Assistant messages with only tool_calls have content=None:
+                # their content is the tool_use blocks added below.
+                parts = []
 
             # ----- simple string → single text part ----------------------- #
             elif isinstance(raw_content, str):
@@ -306,20 +442,24 @@ class EngineAnthropic(BaseChat):
 
             calls = msg.get('tool_calls') or []
             if calls:
-                if raw_content is None:
-                    parts = []
-                for call in calls:
-                    function = call['function']
-                    arguments = function.get('arguments', '{}')
-                    if isinstance(arguments, str):
-                        arguments = json.loads(arguments or '{}')
-                    parts.append({'type': 'tool_use', 'id': call['id'],
-                                  'name': function['name'], 'input': arguments})
+                parts = _tool_turn_blocks(parts, calls)
+            # A text block must have at least one character
+            # (https://platform.claude.com/docs/en/api/messages, TextBlockParam).
+            parts = [part for part in parts if part.get('type') != 'text' or part.get('text')]
             role = msg['role']
             if role == 'tool':
                 role = 'user'
-                parts = [{'type': 'tool_result', 'tool_use_id': msg['tool_call_id'],
-                          'content': raw_content, 'is_error': bool(msg.get('is_error', False))}]
+                result_block = {'type': 'tool_result', 'tool_use_id': msg['tool_call_id'],
+                                'is_error': bool(msg.get('is_error', False))}
+                # ``content`` is optional on a tool_result; null is not a valid value.
+                if raw_content is not None:
+                    result_block['content'] = raw_content
+                parts = [result_block]
+            elif not parts:
+                raise ChatException(
+                    f'A {role} message has no content to send: Anthropic requires at least one '
+                    'non-empty content block in every message',
+                    error_code='EMPTY_MESSAGE_CONTENT')
             anthropic_chat.append({"role": role, "content": parts})
 
         # ------------------------------------------------------------------ #
@@ -363,7 +503,8 @@ class EngineAnthropic(BaseChat):
         else:
             openai_tool_choice = self.kwargs.get('tool_choice', None)
 
-        engine_kwargs = {k: v for k, v in self.kwargs.items() if k not in {'tools', 'tool_choice'}}
+        engine_kwargs = {k: v for k, v in self.kwargs.items()
+                         if k not in {'tools', 'tool_choice'} | OUTPUT_CONTROL_OPTIONS}
         data: dict = {
             'model': self.model,
             'messages': anthropic_chat,
@@ -371,6 +512,7 @@ class EngineAnthropic(BaseChat):
             **engine_kwargs,
             **kwargs,
         }
+        self._apply_output_controls(data, structured_output, reasoning_config)
 
         # Enable server-sent events when streaming
         if stream_mode:
@@ -381,6 +523,7 @@ class EngineAnthropic(BaseChat):
             data['tools'] = request_tools.tools
         if request_tools.tool_choice:
             data['tool_choice'] = request_tools.tool_choice
+        adapt_forced_tool_choice(data, wire='anthropic')
 
         data.setdefault('max_tokens', 4096)
         data.pop('timeout', None)
@@ -397,6 +540,32 @@ class EngineAnthropic(BaseChat):
 
         json_data = json.dumps(data).encode('utf-8')
         return json_data, headers
+
+    @staticmethod
+    def _apply_output_controls(data: dict, structured_output, reasoning_config) -> None:
+        """Map the provider-neutral controls to Messages API fields.
+
+        Structured output → ``output_config.format`` (json_schema). Effort →
+        ``output_config.effort``; a token budget → ``thinking`` with type
+        ``enabled``. Each replaces a native value for the same setting; a
+        native schema next to ``structured_output`` is a conflict.
+        """
+        if structured_output is None and reasoning_config is None:
+            return
+        output_config = dict(data.get('output_config') or {})
+        if structured_output is not None:
+            if 'format' in output_config or data.get('output_format') is not None:
+                raise RequestOptionsError(
+                    'structured_output cannot be combined with output_config.format or output_format')
+            output_config['format'] = anthropic_output_format(structured_output)
+        if reasoning_config is not None:
+            if reasoning_config.effort is not None:
+                output_config['effort'] = reasoning_config.effort
+            if reasoning_config.budget_tokens is not None:
+                data['thinking'] = {**(data.get('thinking') or {}), 'type': 'enabled',
+                                    'budget_tokens': reasoning_config.budget_tokens}
+        if output_config:
+            data['output_config'] = output_config
 
     # ═══════════════════════════════════════════════════════════════════
     # TRANSFORMATION METHODS
@@ -454,34 +623,44 @@ class EngineAnthropic(BaseChat):
     def process_generate(self, claude_response: dict) -> ModelChatResponse:
         """Convert Claude API response to ModelChatResponse format"""
 
-        # Extract tool calls if present
+        # Claude returns content as an ordered list of blocks. Every text block
+        # is part of the answer; thinking blocks are reasoning; redacted
+        # thinking is opaque and only kept for replay.
         tool_calls = None
-        content = None
+        texts: list[str] = []
+        thoughts: list[str] = []
+        preceding: list[dict] = []
+        blocks = claude_response.get('content') or []
+        thinking_seen = any(item.get('type') in THINKING_BLOCKS for item in blocks)
 
-        if claude_response.get('content'):
-            # Claude returns content as a list
-            for item in claude_response['content']:
-                if item['type'] == 'tool_use':
-                    # Convert Claude tool use to OpenAI-style tool call
-                    if tool_calls is None:
-                        tool_calls = []
+        for item in blocks:
+            kind = item.get('type')
+            if kind == 'tool_use':
+                if tool_calls is None:
+                    tool_calls = []
+                tool_call = build_tool_call(
+                    id=item['id'],
+                    name=item['name'],
+                    arguments=json.dumps(item['input'])  # Convert dict to JSON string
+                )
+                tool_call.provider_metadata = _replay_metadata(preceding, thinking_seen)
+                preceding = []
+                tool_calls.append(tool_call)
+                continue
+            if kind == 'text':
+                texts.append(item.get('text', ''))
+            elif kind == 'thinking':
+                thoughts.append(item.get('thinking', ''))
+            elif kind != 'redacted_thinking':
+                continue
+            preceding.append(item)
 
-                    tool_call = build_tool_call(
-                        id=item['id'],
-                        name=item['name'],
-                        arguments=json.dumps(item['input'])  # Convert dict to JSON string
-                    )
-                    tool_calls.append(tool_call)
-                elif item['type'] == 'text':
-                    # If there's text content, use it
-                    content = item.get('text', '')
+        content = ''.join(texts) if texts else None
+        reasoning = ''.join(thoughts) or None
 
         # Map stop_reason to finish_reason using shared mapping
-        finish_reason = map_finish_reason(
-            claude_response.get('stop_reason'),
-            ANTHROPIC_FINISH_REASON_MAP,
-            default=claude_response.get('stop_reason')
-        )
+        finish_reason, native_finish_reason = finish_reason_pair(
+            claude_response.get('stop_reason'), ANTHROPIC_FINISH_REASON_MAP)
 
         # Create usage model (include cache tokens for accurate accounting)
         usage_meta = claude_response['usage']
@@ -500,34 +679,39 @@ class EngineAnthropic(BaseChat):
             finish_reason=finish_reason,
             tool_calls=tool_calls,
             usage=usage,
-            service_tier=claude_response['usage'].get('service_tier')
+            reasoning_content=reasoning,
+            service_tier=claude_response['usage'].get('service_tier'),
+            native_finish_reason=native_finish_reason,
         )
 
     @BaseChat.async_intercept_generate
     async def async_generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
-        json_data, headers = self.prepare_data(chat, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            json_data, headers = self.prepare_data(chat, **kwargs)
         async with AsyncHttpClient() as client:
             response = await client.post_json(url=self.base_url,
                                               data=json_data,
                                               headers=headers,
                                               timeout=kwargs.get('timeout', 30))
 
-            return self.process_generate(response)
+            return annotate_response(self.process_generate(response), adjustments)
 
     @BaseChat.sync_intercept_generate
     def generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
-        json_data, headers = self.prepare_data(chat, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            json_data, headers = self.prepare_data(chat, **kwargs)
         with HttpClient() as client:
             response = client.post_json(url=self.base_url,
                                         data=json_data,
                                         headers=headers,
                                         timeout=kwargs.get('timeout', 30))
-            return self.process_generate(response)
+            return annotate_response(self.process_generate(response), adjustments)
 
     @BaseChat.sync_intercept_stream_generate
     def stream_generate(self, chat: ModelChat, **kwargs):
         # Make the request and read the response.
-        json_data, headers = self.prepare_data(chat, stream=True, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            json_data, headers = self.prepare_data(chat, stream=True, **kwargs)
         with HttpClient() as client:
             state = AnthropicStreamState()
             idx = None
@@ -542,21 +726,29 @@ class EngineAnthropic(BaseChat):
                         idx = c[1]
                         usage = c[2]
                         if c[0]:
-                            yield c[0]
+                            # Reported once, on the first chunk.
+                            item, adjustments = annotate_chunk(c[0], adjustments), None
+                            yield item
+            if not state.stopped:
+                # The event flow ends with message_stop
+                # (https://platform.claude.com/docs/en/build-with-claude/streaming).
+                raise ProviderProtocolError('Anthropic stream ended before message_stop')
             delta = DeltaModel(content='', role=None)
-            choice = ChoiceModel(delta=delta, finish_reason=state.finish_reason, index=0)
-            yield ChatCompletionModel(
+            choice = ChoiceModel(delta=delta, finish_reason=state.finish_reason, index=0,
+                                 native_finish_reason=state.native_finish_reason)
+            yield annotate_chunk(ChatCompletionModel(
                 id=idx,
                 choices=[choice],
                 created=int(time.time()),
                 model=self.model,
                 object='chat.completion.chunk',
                 usage=usage or UsageModel(),
-            )
+            ), adjustments)
 
     @BaseChat.async_intercept_stream_generate
     async def async_stream_generate(self, chat: ModelChat, **kwargs):
-        json_data, headers = self.prepare_data(chat, stream=True, **kwargs)
+        with collect_request_adjustments() as adjustments:
+            json_data, headers = self.prepare_data(chat, stream=True, **kwargs)
         async with AsyncHttpClient() as client:
             state = AnthropicStreamState()
             idx = None
@@ -570,14 +762,21 @@ class EngineAnthropic(BaseChat):
                         idx = c[1]
                         usage = c[2]
                         if c[0]:
-                            yield c[0]
+                            # Reported once, on the first chunk.
+                            item, adjustments = annotate_chunk(c[0], adjustments), None
+                            yield item
+            if not state.stopped:
+                # The event flow ends with message_stop
+                # (https://platform.claude.com/docs/en/build-with-claude/streaming).
+                raise ProviderProtocolError('Anthropic stream ended before message_stop')
             delta = DeltaModel(content='', role=None)
-            choice = ChoiceModel(delta=delta, finish_reason=state.finish_reason, index=0)
-            yield ChatCompletionModel(
+            choice = ChoiceModel(delta=delta, finish_reason=state.finish_reason, index=0,
+                                 native_finish_reason=state.native_finish_reason)
+            yield annotate_chunk(ChatCompletionModel(
                 id=idx,
                 choices=[choice],
                 created=int(time.time()),
                 model=self.model,
                 object='chat.completion.chunk',
                 usage=usage or UsageModel(),
-            )
+            ), adjustments)

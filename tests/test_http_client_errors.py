@@ -8,6 +8,8 @@ import json
 from unittest.mock import MagicMock, AsyncMock, patch
 
 import pytest
+import requests
+import urllib3
 from requests import RequestException
 
 from magic_llm.util.http import HttpError, HttpClient, AsyncHttpClient
@@ -176,6 +178,54 @@ def test_sync_stream_failures_release_response_and_keep_only_safe_errors(binary,
     assert exc.value.response_content is None
     assert "private-test-marker" not in str(exc.value) + caplog.text
     context.__exit__.assert_called_once()
+
+
+TIMEOUTS = [
+    pytest.param(requests.exceptions.ConnectTimeout("connect"), id="connect-timeout"),
+    pytest.param(requests.exceptions.ReadTimeout("read"), id="read-timeout"),
+    # requests reports a read timeout while a streamed body is read as a
+    # ConnectionError wrapping urllib3's ReadTimeoutError.
+    pytest.param(requests.exceptions.ConnectionError(
+        urllib3.exceptions.ReadTimeoutError(None, "https://example.test", "Read timed out.")),
+        id="streamed-body-read-timeout"),
+]
+
+
+@pytest.mark.parametrize("error", TIMEOUTS)
+@pytest.mark.parametrize("read", ["request", "stream_request", "stream_request_bytes"])
+def test_sync_timeouts_are_classified_as_timeouts(read, error):
+    client = HttpClient()
+    client.session = MagicMock()
+    if read == "request":
+        client.session.request.side_effect = error
+    else:
+        response = client.session.request.return_value.__enter__.return_value
+        response.status_code = 200
+
+        def interrupted(*args, **kwargs):
+            raise error
+            yield  # pragma: no cover - makes this a generator
+
+        response.iter_lines.side_effect = interrupted
+        response.iter_content.side_effect = interrupted
+    with pytest.raises(HttpError) as raised:
+        result = getattr(client, read)("POST", "https://example.test")
+        if read != "request":
+            list(result)
+    assert raised.value.code == "PROVIDER_TIMEOUT"
+    assert raised.value.failure.retry_class == "timeout"
+
+
+@pytest.mark.parametrize("read", ["request", "stream_request"])
+def test_a_broken_connection_is_not_a_timeout(read):
+    client = HttpClient()
+    client.session = MagicMock()
+    client.session.request.side_effect = requests.exceptions.ConnectionError("reset")
+    with pytest.raises(HttpError) as raised:
+        result = getattr(client, read)("POST", "https://example.test")
+        if read != "request":
+            list(result)
+    assert raised.value.failure.retry_class == "unavailable"
 
 
 # ─── Slice 18: AsyncHttpClient async error paths ───────────────────────────

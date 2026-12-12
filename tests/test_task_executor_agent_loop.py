@@ -379,3 +379,35 @@ class TestResultNormalizationInLoop:
         assert parsed["status"] == "ok"
         assert "**count**" in parsed["summary"]
         assert "3" in parsed["summary"]
+
+
+class TestTaskResultSize:
+    """A task result is whole; over the executor's limit the model gets the ToolOutputLimitError result."""
+
+    @pytest.mark.asyncio
+    async def test_a_long_task_result_reaches_the_model_whole(self):
+        executor = TaskExecutor()
+
+        async def long_task(query: str) -> str:
+            return "x" * 6000
+
+        executor.register_task(_make_manifest(id="long_task"), long_task)
+        result = await executor.execute_async(_make_call("long_task", {"query": "q"}))
+
+        assert result.is_error is False
+        assert json.loads(result.content)["summary"] == "x" * 6000
+
+    @pytest.mark.asyncio
+    async def test_a_task_result_over_the_limit_is_the_output_limit_error(self):
+        executor = TaskExecutor(max_content_size=1000)
+
+        async def long_task(query: str) -> str:
+            return "x" * 6000
+
+        executor.register_task(_make_manifest(id="long_task"), long_task)
+        result = await executor.execute_async(_make_call("long_task", {"query": "q"}))
+
+        assert result.is_error is True and result.output_limit_exceeded is True
+        assert result.output_limit_chars == 1000 and result.output_chars > 6000
+        assert json.loads(result.content)["type"] == "ToolOutputLimitError"
+        assert "x" * 100 not in result.content

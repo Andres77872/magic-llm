@@ -24,9 +24,12 @@ class ResultNormalizer:
 
     This class is part of the magic-llm runtime contract, moved from
     magic-agents to consolidate ALL task/subagent runtime behavior.
-    """
 
-    MAX_SUMMARY_LENGTH: int = 5000  # Prevent token blowup
+    The summary is the whole output. What the model reads is bounded once, by
+    the tool executor's content limit (``TaskExecutor`` applies it to task
+    results like to any tool result: an over-limit result is the
+    ``ToolOutputLimitError`` result, never a cut).
+    """
 
     @classmethod
     def normalize(
@@ -57,8 +60,7 @@ class ResultNormalizer:
             summary = cls._format_error_summary(manifest, error, status)
         else:
             # Success case: convert output to Markdown
-            content = cls._convert_to_markdown(raw_output)
-            summary = cls._truncate_summary(content)
+            summary = cls._convert_to_markdown(raw_output)
 
         return TaskResult(
             task_id=task_id,
@@ -148,24 +150,6 @@ class ResultNormalizer:
                 lines.append(f"{i}. {item}")
 
         return '\n'.join(lines)
-
-    @classmethod
-    def _truncate_summary(cls, content: str) -> str:
-        """Truncate content to MAX_SUMMARY_LENGTH.
-
-        Adds truncation marker if content exceeds limit.
-
-        Args:
-            content: Full content string.
-
-        Returns:
-            Truncated string with marker if needed.
-        """
-        if len(content) <= cls.MAX_SUMMARY_LENGTH:
-            return content
-
-        truncated = content[:cls.MAX_SUMMARY_LENGTH]
-        return truncated + "... [output truncated, see full logs]"
 
     @classmethod
     def _format_error_summary(

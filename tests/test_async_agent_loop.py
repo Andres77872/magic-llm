@@ -32,7 +32,6 @@ from magic_llm.agent.types import (
     AgentState,
 )
 from magic_llm.agent.tool_executor import ToolExecutor
-from magic_llm.agent.tool_adapters import ToolAdapter
 from magic_llm.agent._loop_shared import (
     _check_budget,
     _finalize_response,
@@ -80,11 +79,6 @@ def _todo(todo_id=1, content="Do work", status="in_progress", priority="high"):
     return {"id": todo_id, "content": content, "status": status, "priority": priority}
 
 
-def _make_mock_adapter():
-    """Create a compatibility adapter for constructor-selection tests."""
-    return MagicMock(spec=ToolAdapter)
-
-
 # ─── Slice 10: AsyncAgentLoop constructor, concurrency guard
 
 class TestAsyncAgentLoopConstructor:
@@ -93,18 +87,15 @@ class TestAsyncAgentLoopConstructor:
     def test_async_loop_constructor_matches_sync(self):
         client = MagicMock()
         client.llm = MagicMock()
-        adapter = _make_mock_adapter()
         from magic_llm.agent.async_agent_loop import AsyncAgentLoop
         loop = AsyncAgentLoop(
             client,
             tools=[lambda: None],
-            adapter=adapter,
             budget=AgentBudget(max_iterations=5),
             deduplicate=True,
         )
         assert loop._budget.max_iterations == 5
         assert loop._deduplicate is True
-        assert loop._adapter is adapter
 
     def test_async_loop_constructor_with_defaults(self):
         client = MagicMock()

@@ -16,10 +16,13 @@ Read the way OpenRouter's API reference describes its stream
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any, Mapping, Optional
 
+from magic_llm.engine._usage_factory import total_tokens_as_reported
 from magic_llm.engine.openai_adapters.base_provider import OpenAiBaseProvider
+from magic_llm.exception.ChatException import RequestOptionsError
 from magic_llm.model import ModelChatResponse
 from magic_llm.model.ModelChatStream import (
     ChatCompletionModel,
@@ -28,6 +31,7 @@ from magic_llm.model.ModelChatStream import (
     UsageModel,
 )
 from magic_llm.util.http import HttpError
+from magic_llm.util.response_mapping import normalize_openai_choices
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
@@ -122,10 +126,14 @@ def usage_from_payload(usage: Any, request_id: Optional[str] = None) -> Optional
     prompt_tokens = _int(usage.get("prompt_tokens"))
     completion_tokens = _int(usage.get("completion_tokens"))
     cost = _cost(usage)
+    reported_total = usage.get("total_tokens")
+    total_tokens, total_source = total_tokens_as_reported(
+        _int(reported_total) if reported_total is not None else None, prompt_tokens, completion_tokens)
     return UsageModel(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_tokens=_int(usage.get("total_tokens")) or prompt_tokens + completion_tokens,
+        total_tokens=total_tokens,
+        total_tokens_source=total_source,
         prompt_tokens_details=PromptTokensDetailsModel(
             cached_tokens=_int(prompt_details.get("cached_tokens")),
             audio_tokens=_int(prompt_details.get("audio_tokens")),
@@ -137,6 +145,7 @@ def usage_from_payload(usage: Any, request_id: Optional[str] = None) -> Optional
         cached_tokens_write=_int(prompt_details.get("cache_write_tokens")),
         provider_request_id=request_id,
         provider_extra={"cost": cost} if cost is not None else None,
+        provider_usage=copy.deepcopy(dict(usage)),
     )
 
 
@@ -157,6 +166,47 @@ class ProviderOpenRouter(OpenAiBaseProvider):
     def __init__(self, **kwargs: Any) -> None:
         kwargs.setdefault("base_url", OPENROUTER_BASE_URL)
         super().__init__(**kwargs)
+
+    def apply_reasoning_config(self, data, config) -> None:
+        """OpenRouter's ``reasoning`` object: ``effort`` or ``max_tokens``, not both.
+
+        ``reasoning_config`` sets the reasoning of the request: it replaces a
+        raw ``reasoning_effort`` and the ``effort`` / ``max_tokens`` of a raw
+        ``reasoning`` object (keeping its other fields, such as ``exclude``),
+        so the body never carries two answers to the same setting.
+        """
+        if config.effort is not None and config.budget_tokens is not None:
+            raise RequestOptionsError('OpenRouter takes a reasoning effort or a token budget, not both')
+        reasoning = dict(data.get('reasoning') or {})
+        if config.effort is not None:
+            reasoning.pop('max_tokens', None)
+            reasoning['effort'] = config.effort
+        else:
+            reasoning.pop('effort', None)
+            reasoning['max_tokens'] = config.budget_tokens
+        data['reasoning'] = reasoning
+        data.pop('reasoning_effort', None)
+
+    def apply_output_controls(self, data) -> None:
+        """Map the controls, then refuse raw reasoning options OpenRouter rejects.
+
+        OpenRouter documents ``reasoning_effort`` as shorthand for
+        ``reasoning.effort`` that "Cannot be used simultaneously with
+        reasoning.effort if they differ", and ``reasoning.max_tokens`` as not
+        combinable with ``reasoning.effort`` or ``reasoning_effort``
+        (https://openrouter.ai/docs/api-reference/chat-completion). Such a
+        request is refused here, before it is sent.
+        """
+        super().apply_output_controls(data)
+        effort = data.get('reasoning_effort')
+        reasoning = data.get('reasoning')
+        if not isinstance(reasoning, Mapping):
+            return
+        efforts = {value for value in (effort, reasoning.get('effort')) if value is not None}
+        if len(efforts) > 1:
+            raise RequestOptionsError('OpenRouter rejects reasoning_effort and a different reasoning.effort')
+        if efforts and reasoning.get('max_tokens') is not None:
+            raise RequestOptionsError('OpenRouter takes a reasoning effort or reasoning.max_tokens, not both')
 
     def process_chunk(
         self,
@@ -194,7 +244,10 @@ class ProviderOpenRouter(OpenAiBaseProvider):
                 "index": previous.index if previous else 0,
                 "delta": {"content": ""},
                 "finish_reason": previous.finish_reason if previous else None,
+                "native_finish_reason": previous.native_finish_reason if previous else None,
             }]
+        else:
+            normalize_openai_choices(choices)
         return ChatCompletionModel(
             id=str(payload.get("id") or id_generation or "openrouter"),
             created=payload.get("created"),
@@ -210,6 +263,8 @@ class ProviderOpenRouter(OpenAiBaseProvider):
             # nothing (cold start, scaling). OpenRouter documents a retry.
             raise HttpError("Provider returned no choice", error_type="no_content")
         normalized = dict(raw)
+        normalized["choices"] = copy.deepcopy(raw["choices"])
+        normalize_openai_choices(normalized["choices"])
         usage = usage_from_payload(normalized.get("usage"), normalized.get("id"))
         if usage is not None:
             normalized["usage"] = usage

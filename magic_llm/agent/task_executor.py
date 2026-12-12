@@ -204,6 +204,12 @@ class TaskExecutor(ToolExecutor):
                 result_content = await self._registry[tool_call.name](**tool_call.arguments)
                 duration_ms = (time.monotonic() - start) * 1000
                 envelope = TaskResult.model_validate_json(result_content)
+                limit = self.content_limit(tool_call.name)
+                if len(result_content) > limit:
+                    # The limit keeps tool results within the model's context
+                    # window: the whole result or the ToolOutputLimitError
+                    # result, never a cut (as for every other tool).
+                    return self.output_limit_result(tool_call, len(result_content), limit, duration_ms)
 
                 return ToolResult(
                     tool_call_id=tool_call.id,

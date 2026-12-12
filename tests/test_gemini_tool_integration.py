@@ -10,7 +10,7 @@ Gemini API responses:
   including functionCall, assert loop continues and completes
 - Non-tool Gemini call unchanged: regression test for backward compatibility
 - Raw Gemini tools: engine/core maps raw tools; canonical flow does not require
-  pre-serialized functionDeclarations from GeminiToolAdapter
+  pre-serialized functionDeclarations
 """
 
 import json

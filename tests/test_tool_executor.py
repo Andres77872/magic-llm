@@ -548,20 +548,20 @@ class TestIsAsyncCallable:
 class TestToolExecutorFailureCauses:
     """Every failed ToolResult must carry a cause the model and UI can read."""
 
-    def test_truncation_sets_error_and_error_type(self):
-        executor = ToolExecutor(max_content_size=20)
+    def test_an_output_over_its_limit_sets_error_and_error_type(self):
+        executor = ToolExecutor(max_content_size=120)
 
         def big_tool() -> str:
-            return "x" * 100
+            return "x" * 200
 
         executor.register("big", big_tool)
         result = executor.execute(_make_call("big"))
 
         assert result.is_error is True
-        assert result.error_type == "ContentTruncated"
-        assert "truncated" in result.error
-        assert "102" in result.error  # json.dumps adds two quote chars
-        assert result.content.endswith("[TRUNCATED]")
+        assert result.error_type == "ToolOutputLimitError"
+        assert "202 characters" in result.error  # json.dumps adds two quote chars
+        assert result.output_chars == 202
+        assert "xxxx" not in result.content
 
     def test_legitimate_truncated_suffix_is_not_flagged(self):
         """A tool that returns a string ending in [TRUNCATED] is not an error."""

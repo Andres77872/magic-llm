@@ -12,11 +12,12 @@ from magic_llm.engine.amazon_adapters import (
 )
 from magic_llm.engine.amazon_adapters.base_provider import AmazonBaseProvider
 from magic_llm.engine.base_chat import BaseChat
-from magic_llm.engine._usage_factory import usage_from_bedrock_invocation_metrics
+from magic_llm.engine._usage_factory import usage_from_bedrock_invocation_metrics, usage_has_tokens
 from magic_llm.engine.tooling import guard_tools_supported
 from magic_llm.model import ModelChatResponse, ModelChat
 from magic_llm.model.ModelAudio import AudioSpeechRequest, AudioTranscriptionsRequest
 from magic_llm.model.ModelChatStream import ChatCompletionModel
+from magic_llm.output_controls import reject_output_controls
 from magic_llm.util.eventstream import AWSEventStreamParser
 from magic_llm.util.http import AsyncHttpClient, HttpClient, HttpError
 from magic_llm.util.sigv4 import (
@@ -98,6 +99,9 @@ class EngineAmazon(BaseChat):
         - Anthropic (Bedrock): Legacy format, no image support
         - Meta: No image support
         """
+        # The Bedrock InvokeModel adapters here have no mapping for either
+        # output control; fail before resolving credentials or sending.
+        reject_output_controls('amazon', kwargs, self.kwargs)
         guard_tools_supported(
             'Amazon Bedrock',
             kwargs.get('tools', self.kwargs.get('tools')),
@@ -148,8 +152,27 @@ class EngineAmazon(BaseChat):
         decoded = base64.b64decode(raw_bytes)
         return json.loads(decoded.decode('utf-8'))
 
+    @staticmethod
+    def _attach_invocation_metrics(chunk: ChatCompletionModel, payload: dict) -> None:
+        """Usage from Bedrock's invocation metrics, for a chunk with none of its own.
+
+        Usage the model reported in the chunk (Nova's ``metadata`` event)
+        is kept exactly as reported; the metrics never replace it.
+        """
+        if usage_has_tokens(chunk.usage):
+            return
+        metrics = payload.get('amazon-bedrock-invocationMetrics')
+        if metrics:
+            chunk.usage = usage_from_bedrock_invocation_metrics(
+                metrics,
+                provider_request_id=payload.get('x-amzn-requestid') or payload.get('requestId'),
+            )
+
     @BaseChat.async_intercept_generate
     async def async_generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
+        # The Bedrock InvokeModel adapters here have no mapping for either
+        # output control; fail before resolving credentials or sending.
+        reject_output_controls('amazon', kwargs, self.kwargs)
         # Resolve credentials off the event loop (may block on IMDS/STS for ambient creds)
         access_key, secret_key, region, session_token = await resolve_credentials_async(
             self.provider.aws_access_key_id,
@@ -197,6 +220,9 @@ class EngineAmazon(BaseChat):
 
     @BaseChat.sync_intercept_generate
     def generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
+        # The Bedrock InvokeModel adapters here have no mapping for either
+        # output control; fail before resolving credentials or sending.
+        reject_output_controls('amazon', kwargs, self.kwargs)
         # Resolve credentials (explicit or ambient)
         access_key, secret_key, region, session_token = resolve_credentials(
             self.provider.aws_access_key_id,
@@ -239,6 +265,9 @@ class EngineAmazon(BaseChat):
 
     @BaseChat.sync_intercept_stream_generate
     def stream_generate(self, chat: ModelChat, **kwargs):
+        # The Bedrock InvokeModel adapters here have no mapping for either
+        # output control; fail before resolving credentials or sending.
+        reject_output_controls('amazon', kwargs, self.kwargs)
         # Resolve credentials (explicit or ambient)
         access_key, secret_key, region, session_token = resolve_credentials(
             self.provider.aws_access_key_id,
@@ -283,11 +312,7 @@ class EngineAmazon(BaseChat):
                         # Bedrock wraps provider events in a 'bytes' field (base64-encoded JSON)
                         provider_event = self._decode_bedrock_chunk(payload)
                         chunk = self.provider.transform_stream_chunk(provider_event)
-                        metrics = payload.get('amazon-bedrock-invocationMetrics', {})
-                        chunk.usage = usage_from_bedrock_invocation_metrics(
-                            metrics,
-                            provider_request_id=payload.get('x-amzn-requestid') or payload.get('requestId'),
-                        )
+                        self._attach_invocation_metrics(chunk, payload)
                         yield chunk
                     elif event_type == 'exception':
                         # Log exception event and yield a final chunk with error info
@@ -299,6 +324,9 @@ class EngineAmazon(BaseChat):
 
     @BaseChat.async_intercept_stream_generate
     async def async_stream_generate(self, chat: ModelChat, **kwargs):
+        # The Bedrock InvokeModel adapters here have no mapping for either
+        # output control; fail before resolving credentials or sending.
+        reject_output_controls('amazon', kwargs, self.kwargs)
         # Resolve credentials off the event loop (may block on IMDS/STS for ambient creds)
         access_key, secret_key, region, session_token = await resolve_credentials_async(
             self.provider.aws_access_key_id,
@@ -351,11 +379,7 @@ class EngineAmazon(BaseChat):
                         # Bedrock wraps provider events in a 'bytes' field (base64-encoded JSON)
                         provider_event = self._decode_bedrock_chunk(payload)
                         chunk = self.provider.transform_stream_chunk(provider_event)
-                        metrics = payload.get('amazon-bedrock-invocationMetrics', {})
-                        chunk.usage = usage_from_bedrock_invocation_metrics(
-                            metrics,
-                            provider_request_id=payload.get('x-amzn-requestid') or payload.get('requestId'),
-                        )
+                        self._attach_invocation_metrics(chunk, payload)
                         yield chunk
                     elif event_type == 'exception':
                         error_info = payload if isinstance(payload, dict) else {}

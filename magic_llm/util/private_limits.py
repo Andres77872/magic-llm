@@ -76,6 +76,7 @@ class PrivateRequestLimits:
         options['max_tokens'] = cap
         # Profile settings replace graph/runtime sampling, including aliases.
         options.pop('reasoning', None)
+        options.pop('reasoning_config', None)
         for name in ('temperature', 'top_p', 'reasoning_effort'):
             options.pop(name, None)
             if (value := getattr(self, name)) is not None:

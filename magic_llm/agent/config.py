@@ -31,10 +31,6 @@ ENABLE_BUILTIN_TODO_TOOLS: bool = True
 # Default: 10 (reasonable for most use cases)
 MAX_GLOBAL_DEPTH: int = 10
 
-# Maximum summary length for TaskResult
-# Prevents token blowup from long child outputs
-MAX_SUMMARY_LENGTH: int = 5000
-
 # Default values for SubagentManifest fields
 DEFAULT_TIMEOUT_SECONDS: int = 30
 DEFAULT_MAX_CONCURRENCY: int = 5

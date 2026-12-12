@@ -17,6 +17,8 @@ client = MagicLLM(
 
 - `account_id` is required. Requests go to `https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}`.
 - Chat, streaming, async chat, and async streaming are supported.
+- Options given to the constructor are sent with every request; an option given to the call replaces the constructor's.
+- Workers AI documents no finish reason. A successful run is reported as `finish_reason="stop"` with `native_finish_reason=None`; stream chunks carry no finish reason. A response with `success: false` raises an `HttpError` instead of returning an empty answer. `usage.provider_usage` is `result.usage`.
 - Tool calling is unsupported. Passing `tools` raises `TOOL_WIRING_NOT_IMPLEMENTED`.
 - Vision input is unsupported. Images are rejected before any request is sent; see [unsupported-feature errors](index.md#unsupported-feature-errors).
 - Audio is unsupported, and TTS/STT methods raise `UNSUPPORTED_MEDIA_OPERATION`.

@@ -6,6 +6,9 @@ from magic_llm.util.http import AsyncHttpClient
 
 class ProviderFireworks(OpenAiBaseProvider):
     supports_stt_async = True
+    # Fireworks documents json_schema as {name, schema} and enforces the
+    # schema; it documents no ``strict`` field.
+    structured_output_sends_strict = False
 
     ASR_HOSTS = {
         'whisper-v3': 'https://audio-prod.api.fireworks.ai/v1',

@@ -4,11 +4,14 @@ import time
 from typing import Dict, Any, Tuple, Optional
 
 from magic_llm.engine.base_chat import BaseChat
+from magic_llm.engine._usage_factory import usage_from_openai_payload
+from magic_llm.engine.openai_adapters.base_provider import _messages_for_wire
 from magic_llm.engine.tooling import guard_tools_supported
-from magic_llm.exception.ChatException import ChatException
+from magic_llm.exception.ChatException import ChatException, RequestOptionsError, UnsupportedFeatureError
 from magic_llm.model import ModelChat, ModelChatResponse
+from magic_llm.output_controls import OUTPUT_CONTROL_OPTIONS, cloudflare_response_format, pop_output_controls
 from magic_llm.model.ModelChatStream import ChatCompletionModel, UsageModel
-from magic_llm.util.http import AsyncHttpClient, HttpClient
+from magic_llm.util.http import AsyncHttpClient, HttpClient, HttpError
 from magic_llm.util.response_mapping import (
     build_response,
     build_stream_chunk,
@@ -37,6 +40,15 @@ class EngineCloudFlare(BaseChat):
         return False
 
     def prepare_data(self, chat: ModelChat, **kwargs):
+        structured_output, reasoning_config = pop_output_controls(kwargs, self.kwargs)
+        if reasoning_config is not None:
+            # Workers AI text models have no common reasoning parameter; each
+            # model documents its own input, if any.
+            raise UnsupportedFeatureError('cloudflare', 'reasoning_config')
+        if structured_output is not None and kwargs.get('stream'):
+            # Workers AI JSON mode documents that it does not support streaming.
+            raise UnsupportedFeatureError('cloudflare', 'structured_output with streaming',
+                                          'Workers AI JSON mode does not stream')
         if self._has_image_content(chat):
             raise ChatException(
                 message=(
@@ -56,11 +68,21 @@ class EngineCloudFlare(BaseChat):
             **self.headers
         }
         data = {
-            'messages': chat.get_messages(),
+            # Standard message fields only: runtime replay state and another
+            # provider's tool-call data (extra_content) are never sent.
+            'messages': _messages_for_wire(chat.get_messages()),
+            # Engine defaults first, call-time values second: a call overrides.
+            **{k: v for k, v in self.kwargs.items() if k not in OUTPUT_CONTROL_OPTIONS},
             **kwargs,
-            **self.kwargs
         }
         data.pop('timeout', None)
+        # Checked above: no tools are sent; an empty list or None is no option.
+        data.pop('tools', None)
+        data.pop('tool_choice', None)
+        if structured_output is not None:
+            if data.get('response_format') is not None:
+                raise RequestOptionsError('structured_output cannot be combined with response_format')
+            data['response_format'] = cloudflare_response_format(structured_output)
         json_data = json.dumps(data).encode('utf-8')
         return json_data, headers
 
@@ -108,23 +130,31 @@ class EngineCloudFlare(BaseChat):
     def process_generate(self, r: dict) -> ModelChatResponse:
         """Process Cloudflare response and convert to ModelChatResponse"""
 
+        if r.get('success', True) is False:
+            # The v4 envelope reports a failed run with ``success: false``
+            # and an ``errors`` list; there is no answer to return.
+            raise HttpError('Provider generation failed', response_content=json.dumps(r).encode(),
+                            error_type='server')
+
         # Extract the result data
-        result = r.get('result', {})
+        result = r.get('result') or {}
 
         # Create usage model
-        usage_data = result.get('usage', {})
-        usage = UsageModel(
-            prompt_tokens=usage_data.get('prompt_tokens', 0),
-            completion_tokens=usage_data.get('completion_tokens', 0),
-            total_tokens=usage_data.get('total_tokens', 0)
-        )
+        usage = usage_from_openai_payload({'usage': result.get('usage') or {}})
+
+        # In JSON mode ``response`` is the parsed object, not a string.
+        content = result.get('response', '')
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content)
 
         # Build standardized response
         return build_response(
             id=f"cloudflare_{int(time.time() * 1000)}",
             model='cloudflare',  # Cloudflare doesn't provide model name in response
-            content=result.get('response', ''),
-            finish_reason='stop' if r.get('success', True) else 'error',
+            content=content,
+            # Workers AI documents no finish reason: a successful run is
+            # reported as ``stop`` and native_finish_reason stays None.
+            finish_reason='stop',
             usage=usage
         )
 
@@ -152,11 +182,7 @@ class EngineCloudFlare(BaseChat):
         payload = json.loads(event[5:].strip())
         usage = None
         if 'usage' in payload:
-            usage = UsageModel(
-                prompt_tokens=payload['usage']['prompt_tokens'],
-                completion_tokens=payload['usage']['completion_tokens'],
-                total_tokens=payload['usage']['total_tokens'],
-            )
+            usage = usage_from_openai_payload({'usage': payload['usage'] or {}})
         return build_stream_chunk(
             id='1',
             model=self.model,

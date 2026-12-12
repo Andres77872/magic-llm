@@ -244,7 +244,11 @@ def test_cohere_multiturn_preparation_preserves_caller_history():
         assert chat.messages == original
         assert json.loads(engine.transform_request(chat)[0]) == first
         assert first["preamble"] == "policy" and first["message"] == "third"
-        assert [msg["role"] for msg in first["messages"]] == ["User", "Chatbot"]
+        # v1 Chat: history is chat_history, USER/CHATBOT turns with ``message``
+        # (https://docs.cohere.com/v1/reference/chat).
+        assert first["chat_history"] == [{"role": "USER", "message": "first"},
+                                         {"role": "CHATBOT", "message": "second"}]
+        assert "messages" not in first
     finally:
         engine.executor.shutdown(wait=False)
 

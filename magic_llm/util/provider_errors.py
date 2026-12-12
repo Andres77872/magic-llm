@@ -6,13 +6,15 @@ are classified while they are in hand and then dropped: no body, and no
 message taken from one, becomes exception text or audit data.
 """
 import json
+from dataclasses import dataclass
+from typing import Optional
 
 from magic_llm.exception.ChatException import ChatException, ProviderProtocolError
 
 _AUTH = frozenset({'invalid_api_key', 'invalid_api_token', 'authentication_error',
     'invalid_authentication', 'unauthenticated', 'api_key_invalid', 'authentication'})
 _QUOTA = frozenset({'insufficient_quota', 'quota_exceeded', 'credit_balance_too_low',
-    'payment_required'})
+    'payment_required', 'billing_error'})
 _KNOWN = _AUTH | _QUOTA | {'permission_denied', 'rate_limit_exceeded', 'rate_limit_error'}
 
 #: Error types a provider reports that say a request is too large for the
@@ -33,9 +35,15 @@ ERROR_TYPES = CONTEXT_ERROR_TYPES | _KNOWN | frozenset({
     'server', 'unmapped', 'no_content',
     # OpenAI
     'invalid_request_error', 'server_error', 'model_not_found', 'string_above_max_length',
-    # Anthropic
-    'permission_error', 'not_found_error', 'api_error', 'overloaded_error',
+    # Anthropic (https://platform.claude.com/docs/en/api/errors)
+    'permission_error', 'not_found_error', 'api_error', 'overloaded_error', 'timeout_error',
 })
+
+#: Typed error kinds that say the request ran out of time: OpenRouter's
+#: ``timeout`` and Anthropic's ``timeout_error``, which the API also sends
+#: with statuses other than 504 (a 500 when a request reaches the server's
+#: time limit before the response starts).
+_TIMEOUT_TYPES = frozenset({'timeout', 'timeout_error'})
 
 # Phrases providers use for a context overflow when they give no typed code
 # (a plain HTTP 400). Matched only to classify; the text is never kept.
@@ -63,6 +71,20 @@ MESSAGES = {
     # host can tell its user what to change instead of "try again later".
     'EXECUTION_INPUT_LIMIT_EXCEEDED': 'The request is larger than the input budget set for this model.',
     'EXECUTION_MESSAGE_LIMIT_EXCEEDED': 'The request has more messages than the limit set for this model.',
+    # ModelChat's history window (``max_input_tokens`` / ``max_messages``):
+    # the messages that are always sent (system messages and the current
+    # turn), or with require_complete_context() the whole request, do not fit.
+    'COMPLETE_CONTEXT_EXCEEDS_TOKEN_LIMIT':
+        'The messages that must be sent are larger than the input token budget set for this model.',
+    'COMPLETE_CONTEXT_EXCEEDS_MESSAGE_LIMIT':
+        'The messages that must be sent are more than the message limit set for this model.',
+}
+
+#: ``ProviderFailure.retry_class`` for each classification a retry may fix.
+RETRY_CLASSES = {
+    'PROVIDER_RATE_LIMITED': 'rate_limit',
+    'PROVIDER_TIMEOUT': 'timeout',
+    'PROVIDER_UNAVAILABLE': 'unavailable',
 }
 
 #: Statuses and the typed error kind that say the model ran out of time. The
@@ -170,7 +192,7 @@ def failure_code(status, provider_code=None, error_type=None, context_overflow=F
         return 'PROVIDER_PERMISSION_DENIED'
     if status == 429:
         return 'PROVIDER_RATE_LIMITED'
-    if status in _TIMEOUT_STATUSES or error_type == 'timeout':
+    if status in _TIMEOUT_STATUSES or error_type in _TIMEOUT_TYPES:
         return 'PROVIDER_TIMEOUT'
     return 'PROVIDER_UNAVAILABLE'
 
@@ -225,3 +247,56 @@ def provider_error_detail(error, *, byok=False):
     return {'code': code, 'message': MESSAGES[code], 'type': 'provider_error',
             **({'provider_status': status} if status is not None else {}),
             **({'error_type': error_type} if error_type is not None else {})}
+
+
+@dataclass(frozen=True)
+class ProviderFailure:
+    """What a failed provider attempt was, without any provider text.
+
+    ``code``: the safe classification (a ``MESSAGES`` key such as
+    ``PROVIDER_RATE_LIMITED``), or the library's own ``error_code`` when the
+    library refused the request itself (``VISION_NOT_SUPPORTED``) and
+    ``NOT_IMPLEMENTED`` for an operation the engine does not implement.
+    ``retry_class``: ``"rate_limit"``, ``"timeout"`` or ``"unavailable"``
+    when the same request may succeed later (``RETRY_CLASSES``); ``None``
+    when retrying it cannot help (a library refusal, or an HTTP 4xx other
+    than 408 and 429). ``status_code``: the provider's HTTP
+    status, if there was one. ``error_type``: the provider's typed error
+    kind (``ERROR_TYPES``). ``retry_after``: seconds the provider asked to
+    wait, if it said. ``error_class``: class name of the original exception.
+    """
+
+    code: str
+    retry_class: Optional[str]
+    status_code: Optional[int]
+    error_type: Optional[str]
+    retry_after: Optional[float]
+    error_class: str
+
+
+def provider_failure(error):
+    """The :class:`ProviderFailure` for *error* and its ``__cause__`` chain."""
+    chain, current = [], error
+    while current is not None and len(chain) < 8 and all(current is not item for item in chain):
+        chain.append(current)
+        current = getattr(current, '__cause__', None)
+    root = chain[-1]
+    detail = provider_error_detail(error)
+    status = detail.get('provider_status')
+    error_type = detail.get('error_type')
+    retry_after = next((item.retry_after for item in chain
+                        if type(getattr(item, 'retry_after', None)) in (int, float)), None)
+    code = detail['code']
+    provider_reported = status is not None or error_type is not None
+    if not provider_reported and isinstance(root, NotImplementedError):
+        code = 'NOT_IMPLEMENTED'
+    elif (not provider_reported and isinstance(root, ChatException)
+            and isinstance(root.error_code, str) and root.error_code):
+        code = root.error_code
+    # A 4xx other than 408 and 429 is the provider refusing this request:
+    # sending it again cannot help, whatever the classification.
+    permanent = status is not None and 400 <= status < 500 and status not in (408, 429)
+    return ProviderFailure(code=code, retry_class=None if permanent else RETRY_CLASSES.get(code),
+                           status_code=status,
+                           error_type=error_type, retry_after=retry_after,
+                           error_class=type(root).__name__)

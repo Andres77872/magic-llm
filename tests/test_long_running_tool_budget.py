@@ -244,7 +244,7 @@ class TestPhase1Integration:
         executor = ToolExecutor(
             per_tool_timeout=1.0,
             tool_timeouts={"generate_image": 10.0},
-            max_content_sizes={"generate_image": 20},
+            max_content_sizes={"generate_image": 120},
         )
 
         async def image_tool() -> dict:
@@ -254,8 +254,8 @@ class TestPhase1Integration:
         executor.register("generate_image", image_tool)
         result = await executor.execute_async(_make_call("generate_image"))
 
-        # Truncation now carries its cause instead of a bare is_error flag.
-        assert result.error_type == "ContentTruncated"
-        assert "truncated" in result.error
-        # Content: truncated by max_content_size=20
-        assert result.content.endswith("[TRUNCATED]")
+        # Over max_content_size=120: an error result with its cause, nothing cut.
+        assert result.error_type == "ToolOutputLimitError"
+        assert result.output_limit_exceeded and result.output_limit_chars == 120
+        assert "120-character limit" in result.error
+        assert "/images/img.webp" not in result.content

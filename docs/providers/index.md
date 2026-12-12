@@ -24,9 +24,9 @@ Unsupported features fail before any request is sent, but the errors differ:
 | Feature | What you get |
 | --- | --- |
 | Tools on `amazon`, `cloudflare`, `cohere`, `azure` | `ChatException` with `error_code="TOOL_WIRING_NOT_IMPLEMENTED"`. No retry or fallback. |
-| Images on a non-vision adapter | One attempt, no retries. A configured `fallback` handles the request; otherwise `ChatException` with `error_code="STREAM_GENERATION_ERROR"`, whose `__context__` is the `VISION_NOT_SUPPORTED` error. |
+| Images on a non-vision adapter | One attempt, no retries. A configured `fallback` handles the request; otherwise `ChatException` with `error_code="GENERATION_ERROR"` (`"STREAM_GENERATION_ERROR"` for a stream call), whose `__cause__` is the `VISION_NOT_SUPPORTED` error. |
 | Unsupported TTS/STT method | `ChatException` with `error_code="UNSUPPORTED_MEDIA_OPERATION"`, naming the supported alternative |
-| Chat on `azure` | One attempt, no retries. A configured `fallback` handles the request; otherwise `ChatException` with `error_code="STREAM_GENERATION_ERROR"`, whose `__context__` is the `NotImplementedError`. |
+| Chat on `azure` | One attempt, no retries. A configured `fallback` handles the request; otherwise `ChatException` with `error_code="GENERATION_ERROR"` (`"STREAM_GENERATION_ERROR"` for a stream call), whose `__cause__` is the `NotImplementedError`. |
 | `list_models()` on `amazon`, `cloudflare`, or an `openai` client with `private_transport=True` | `NotImplementedError` |
 | `embedding()` / `async_embedding()` on any engine except `openai` | Returns `None` (no error) |
 

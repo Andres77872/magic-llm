@@ -537,17 +537,18 @@ def test_openai_wire_never_receives_native_google_replay_fields():
     assert payload['messages'][-2]=={'role':'assistant','content':'Earlier answer'}
 
 
-def test_opt_in_complete_output_invalidates_earlier_truncated_dedup_result():
+def test_opt_in_complete_output_invalidates_earlier_fitted_dedup_result():
     calls=[]
     def large():
         calls.append(1)
         return {'prompt':'x'*1000}
-    executor=ToolExecutor(max_content_size=100)
+    executor=ToolExecutor(max_content_size=100,enable_dedup=True,
+                          result_fitter=lambda name,output,limit:{'prompt':'first 10 characters'})
     executor.register('large',large)
     first=executor.execute(CanonicalToolCall(id='one',name='large',arguments={}))
-    assert '[TRUNCATED]' in first.content
+    assert not first.is_error and first.output_limit_exceeded
     executor.require_complete_output('large')
     second=executor.execute(CanonicalToolCall(id='two',name='large',arguments={}))
     assert len(calls)==2
-    assert second.error_type=='ToolOutputLimitError' and '[TRUNCATED]' not in second.content
+    assert second.error_type=='ToolOutputLimitError' and 'first 10' not in second.content
     assert json.loads(second.content)['type']=='ToolOutputLimitError'

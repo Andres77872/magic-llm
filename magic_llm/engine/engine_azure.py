@@ -6,6 +6,7 @@ from magic_llm.engine.base_chat import BaseChat
 from magic_llm.engine.tooling import guard_tools_supported
 from magic_llm.model import ModelChat, ModelChatResponse
 from magic_llm.model.ModelAudio import AudioSpeechRequest, AudioTranscriptionsRequest
+from magic_llm.output_controls import reject_output_controls
 from magic_llm.util.http import AsyncHttpClient
 
 
@@ -103,6 +104,8 @@ class EngineAzure(BaseChat):
 
     @BaseChat.async_intercept_generate
     async def async_generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
+        # Azure Speech has no chat mechanism for either output control.
+        reject_output_controls('azure', kwargs, self.kwargs)
         guard_tools_supported(
             'Azure',
             kwargs.get('tools', self.kwargs.get('tools')),
@@ -112,6 +115,8 @@ class EngineAzure(BaseChat):
 
     @BaseChat.sync_intercept_generate
     def generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
+        # Azure Speech has no chat mechanism for either output control.
+        reject_output_controls('azure', kwargs, self.kwargs)
         guard_tools_supported(
             'Azure',
             kwargs.get('tools', self.kwargs.get('tools')),
@@ -121,6 +126,8 @@ class EngineAzure(BaseChat):
 
     @BaseChat.sync_intercept_stream_generate
     def stream_generate(self, chat: ModelChat, **kwargs):
+        # Azure Speech has no chat mechanism for either output control.
+        reject_output_controls('azure', kwargs, self.kwargs)
         guard_tools_supported(
             'Azure',
             kwargs.get('tools', self.kwargs.get('tools')),
@@ -130,6 +137,8 @@ class EngineAzure(BaseChat):
 
     @BaseChat.async_intercept_stream_generate
     async def async_stream_generate(self, chat: ModelChat, **kwargs):
+        # Azure Speech has no chat mechanism for either output control.
+        reject_output_controls('azure', kwargs, self.kwargs)
         guard_tools_supported(
             'Azure',
             kwargs.get('tools', self.kwargs.get('tools')),

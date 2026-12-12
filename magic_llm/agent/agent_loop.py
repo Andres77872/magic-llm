@@ -2,8 +2,7 @@
 
 Encapsulates the full ReAct-style loop as a state machine with
 dependency-injected orchestration components (ToolExecutor, AgentHooks).
-Engine/core tooling owns provider-specific tool mapping and result injection;
-ToolAdapter remains only as a deprecated compatibility constructor option.
+Engine/core tooling owns provider-specific tool mapping and result injection.
 
 NOT thread-safe. Each instance should be used by a single thread.
 Concurrent .run()/.stream() calls on the same instance raise RuntimeError.
@@ -15,7 +14,6 @@ from magic_llm.engine.attempt_control import ProviderAttemptControl, reject_sync
 from magic_llm.agent.control import AgentLoopControl, AgentControlError
 from magic_llm.agent.request import validate_agent_request, observer_tool_result
 
-import json
 import copy
 import logging
 import threading
@@ -33,10 +31,10 @@ from magic_llm.agent._loop_shared import (
     _reserve_tool_call_ids,
     final_answer_inputs,
     final_answer_tool_calls,
+    provider_options,
 )
 from magic_llm.agent.builtin_tools import create_builtin_todo_bundle
 from magic_llm.agent.hooks import AgentHooks
-from magic_llm.agent.tool_adapters import ToolAdapter, ToolAdapterFactory
 from magic_llm.agent.tool_executor import ToolExecutor
 from magic_llm.agent.types import (
     AgentBudget,
@@ -73,14 +71,18 @@ class AgentLoop:
         tool_functions: Dict mapping custom names to callables.
         budget: An optional AgentBudget instance (defaults to AgentBudget()).
         hooks: An optional AgentHooks implementation (defaults to no-op).
-        adapter: Deprecated compatibility option retained for direct callers.
-            Canonical tooling behavior does not use this adapter.
         tool_executor: An optional ToolExecutor instance. Created internally if None.
         deduplicate: Enable tool deduplication (default: False, opt-in).
         content_separator: String to join content between iterations (default: "\\n\\n").
         tool_choice: Tool choice parameter for the LLM (default: "auto").
-        **kwargs: Extra kwargs stored for passthrough to LLM calls.
-            Note: 'engine_type' is explicitly ignored.
+        builtin_todo_tools: Offer the built-in ``todowrite``/``todoread``
+            tools (their schemas only: the loop adds no system text).
+            ``None`` (default) follows
+            ``magic_llm.agent.config.ENABLE_BUILTIN_TODO_TOOLS`` (True).
+        **kwargs: Provider options sent with every LLM call (``model``,
+            ``temperature``, ``structured_output``...). A ``run()``/``stream()``
+            argument name or a value that is not JSON data raises ``TypeError``
+            (``_loop_shared.provider_options``). 'engine_type' is ignored.
     """
 
     def __init__(
@@ -90,7 +92,6 @@ class AgentLoop:
         tool_functions: Optional[dict[str, Callable[..., Any]]] = None,
         budget: Optional[AgentBudget] = None,
         hooks: Optional[AgentHooks] = None,
-        adapter: Optional[ToolAdapter] = None,
         tool_executor: Optional[ToolExecutor] = None,
         deduplicate: bool = False,
         content_separator: str = "\n\n",
@@ -128,12 +129,6 @@ class AgentLoop:
         self._budget = budget if budget is not None else AgentBudget()
         self._hooks = hooks  # None = no-op (handled by _invoke_hook_safely)
 
-        # Adapter: explicit override takes precedence over auto-detection
-        if adapter is not None:
-            self._adapter = adapter
-        else:
-            self._adapter = ToolAdapterFactory.create_for_client(client)
-
         # Tool executor: explicit override or create internally
         if tool_executor is not None:
             self._executor = tool_executor
@@ -155,7 +150,7 @@ class AgentLoop:
                 "engine_type=%r is ignored; provider is inferred from client.llm",
                 engine_type,
             )
-        self._generate_kwargs = kwargs
+        self._generate_kwargs = provider_options("AgentLoop", kwargs)
 
         # Concurrency guard
         self._lock = threading.Lock()
@@ -376,18 +371,7 @@ class AgentLoop:
                 # and will do next). It never joins the final answer.
                 if tool_calls:
                     # Convert CanonicalToolCall to dict format for chat
-                    tool_call_dicts = [
-                        {
-                            "id": tc.id,
-                            "provider_metadata": tc.provider_metadata,
-                            "type": "function",
-                            "function": {
-                                "name": tc.name,
-                                "arguments": json.dumps(tc.arguments),
-                            },
-                        }
-                        for tc in tool_calls
-                    ]
+                    tool_call_dicts = [tc.message_entry() for tc in tool_calls]
                     chat.add_tool_call_message(
                         tool_calls=tool_call_dicts,
                         responses_output=response.responses_output,
@@ -605,6 +589,7 @@ class AgentLoop:
                                     role="assistant",
                                     content=summary.content if summary.content else None,
                                     tool_calls=None,
+                                    reasoning_content=summary.reasoning_content or None,
                                 ),
                                 finish_reason=summary.finish_reason,
                             )
@@ -660,18 +645,7 @@ class AgentLoop:
                     # Add the tool-call message with the model's text beside its calls
                         # (its own context; never part of the final answer)
                     if tool_calls:
-                        tool_call_dicts = [
-                            {
-                                "id": tc.id,
-                                "provider_metadata": tc.provider_metadata,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": json.dumps(tc.arguments),
-                                },
-                            }
-                            for tc in tool_calls
-                        ]
+                        tool_call_dicts = [tc.message_entry() for tc in tool_calls]
                         chat.add_tool_call_message(
                             tool_calls=tool_call_dicts,
                             responses_output=response.responses_output,

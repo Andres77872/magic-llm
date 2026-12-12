@@ -108,7 +108,7 @@ async def test_rejection_is_attempted_once_and_keeps_the_final_error(mode, error
             await _run(mode, calls, instance)
     assert calls.count == 1
     assert not sleep.called and not async_sleep.called
-    assert caught.value.error_code == 'STREAM_GENERATION_ERROR'
+    assert caught.value.error_code == ('STREAM_GENERATION_ERROR' if 'stream' in mode else 'GENERATION_ERROR')
     assert 'after 1 attempts' in caught.value.message
     assert isinstance(caught.value.__context__, (ChatException, NotImplementedError))
     assert len([s for s in statuses if s and s.startswith('ERROR')]) == 1
@@ -166,8 +166,8 @@ async def test_real_adapter_vision_rejection_is_not_retried():
         with pytest.raises(ChatException) as caught:
             client.llm.generate(chat)
     assert not sleep.called
-    assert caught.value.error_code == 'STREAM_GENERATION_ERROR'
-    assert caught.value.__context__.error_code == 'VISION_NOT_SUPPORTED'
+    assert caught.value.error_code == 'GENERATION_ERROR'
+    assert caught.value.__cause__.error_code == 'VISION_NOT_SUPPORTED'
 
 
 async def test_azure_chat_is_not_retried():
@@ -176,8 +176,8 @@ async def test_azure_chat_is_not_retried():
         with pytest.raises(ChatException) as caught:
             await client.llm.async_generate(_chat())
     assert not sleep.called
-    assert caught.value.error_code == 'STREAM_GENERATION_ERROR'
-    assert isinstance(caught.value.__context__, NotImplementedError)
+    assert caught.value.error_code == 'GENERATION_ERROR'
+    assert isinstance(caught.value.__cause__, NotImplementedError)
 
 
 async def test_private_transport_does_not_list_models(monkeypatch):

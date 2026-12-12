@@ -1,19 +1,16 @@
 import base64
-import json
-from magic_llm.util.request_privacy import protected_payload_summary
-import logging
-import os
 
-from magic_llm.engine.openai_adapters.base_provider import OpenAiBaseProvider, _dump_payload, _dump_payload_full, _messages_for_wire
-
-logger = logging.getLogger(__name__)
-from magic_llm.engine.tooling import map_request_tools
-from magic_llm.model import ModelChat
+from magic_llm.engine.openai_adapters.base_provider import OpenAiBaseProvider
 from magic_llm.model.ModelAudio import AudioSpeechRequest
 from magic_llm.util.http import AsyncHttpClient
 
 
 class ProviderDeepInfra(OpenAiBaseProvider):
+    """DeepInfra's OpenAI-compatible endpoint.
+
+    Chat requests are the base ``transform_request`` (``prepare_data`` is the
+    same method), which ``EngineOpenAI`` calls for every request.
+    """
     supports_tts_async = True
 
     def __init__(self,
@@ -23,60 +20,6 @@ class ProviderDeepInfra(OpenAiBaseProvider):
             base_url=base_url,
             **kwargs
         )
-
-    def prepare_data(self,
-                     chat:
-                     ModelChat,
-                     **kwargs) -> tuple[bytes, dict[str, str]]:
-        # Construct the header and data to be sent in the request.
-        messages = _messages_for_wire(chat.get_messages())
-
-        for message in messages:
-            if message['role'] == 'user' and isinstance(message['content'], list):
-                for item in message['content']:
-                    if item.get('type') == 'text':
-                        item.pop('image_url', None)
-                    if item.get('type') == 'image_url':
-                        item.pop('text', None)
-        data = {
-            "model": self.model,
-            "messages": messages,
-            # init-time defaults first, call-time overrides second
-            **self.kwargs,
-            **kwargs,
-        }
-        if 'callback' in data:
-            data.pop('callback')
-        if 'fallback' in data:
-            data.pop('fallback')
-        if data.pop('json_output', False):
-            if 'response_format' not in data:
-                data['response_format'] = {"type": "json_object"}
-        if data.pop('json_mode', False):
-            if 'response_format' not in data:
-                data['response_format'] = {"type": "json_object"}
-        # Normalize through the engine/core tooling boundary and preserve named
-        # forced tool choices instead of silently downgrading them to "auto".
-        request_tools = map_request_tools('deepinfra', data.get('tools'), data.get('tool_choice'))
-        if request_tools.tools is not None:
-            data['tools'] = request_tools.tools
-        elif 'tools' in data:
-            data.pop('tools')
-        if request_tools.tool_choice is not None:
-            data['tool_choice'] = request_tools.tool_choice
-        elif 'tool_choice' in data:
-            data.pop('tool_choice')
-
-        chat.validate_provider_payload(data)
-
-        if os.environ.get("MAGIC_LLM_DEBUG_PAYLOAD"):
-            logger.info("MAGIC_LLM_DEBUG_PAYLOAD %s", (protected_payload_summary(self, data) if chat.complete_context_required else _dump_payload(self, data)))
-
-        if os.environ.get("MAGIC_LLM_DEBUG_PAYLOAD_FULL"):
-            logger.info("MAGIC_LLM_DEBUG_PAYLOAD_FULL %s", (protected_payload_summary(self, data) if chat.complete_context_required else _dump_payload_full(self, data)))
-
-        json_data = json.dumps(data).encode('utf-8')
-        return json_data, self.headers
 
     async def async_audio_speech(self, data: AudioSpeechRequest, **kwargs):
         payload = {

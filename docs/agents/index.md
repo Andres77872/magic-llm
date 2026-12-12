@@ -44,5 +44,7 @@ Tool calling is supported for OpenAI (Chat Completions and `endpoint="responses"
 - Lifecycle hooks observe loop progress.
 - `deduplicate=True` avoids repeated tool-call fingerprints.
 - Agent loop instances are guarded against concurrent `.run()` / `.stream()` calls.
+- Extra keyword arguments of `AgentLoop`, `AsyncAgentLoop` and the `run_agent*` wrappers (`model`, `temperature`, `reasoning_effort`, `structured_output`, `reasoning_config`...) are provider options sent with every model call. The name of a `run()` / `stream()` argument (`user_input`, `system_prompt`, `extra_messages`, `initial_chat`, `continuation`, `max_iterations`, `task_executor`, `messages`, `chat`, `stream`) or of an option only the other loop has (`heartbeat_cb`, `control_clock`), and a value that is not JSON data, raise `TypeError` when the loop is built, before any request. `engine_type` is ignored.
+- `builtin_todo_tools` switches the built-in `todowrite` / `todoread` tools on each loop (`None`, the default, follows `magic_llm.agent.config.ENABLE_BUILTIN_TODO_TOOLS`, which is `True`). The loops add only their schemas, never system text; a tool manifest in the system prompt is the caller's.
 
 Read next: [production integration](production-integration.md), [request integrity](request-integrity.md), [tool calling](tool-calling.md), [budgets and hooks](budget-hooks.md), [subagents](subagents.md).

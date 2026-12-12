@@ -778,7 +778,7 @@ class TestAnthropicCompatibilityNotes:
 
     Anthropic strict tool pairing requires integration testing with:
     - Real Anthropic client or comprehensive mock
-    - AnthropicToolAdapter with strict tool_call/tool_result pairing
+    - engine/core Anthropic tooling with strict tool_call/tool_result pairing
     - Nested TaskResult JSON serialization
 
     This test documents the expected behavior without full integration proof.
@@ -835,6 +835,5 @@ class TestAnthropicCompatibilityNotes:
         assert "error" in parsed
         assert parsed["error"]["error_type"] == "ExecutionError"
 
-        # Note: AnthropicToolAdapter.serialize_tool_results() wraps this JSON
-        # in a role="tool" message with tool_call_id pairing.
-        # Full integration test requires AnthropicToolAdapter setup.
+        # Note: engine/core append_tool_results("anthropic", ...) wraps this
+        # JSON in a tool_result block paired by tool_use_id.

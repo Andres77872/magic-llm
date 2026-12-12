@@ -169,7 +169,7 @@ class TestSyncInterceptGenerateRetry:
             wrapped(instance, _make_chat())
 
         assert "Generation failed after 2 attempts" in str(exc_info.value.message)
-        assert exc_info.value.error_code == "STREAM_GENERATION_ERROR"
+        assert exc_info.value.error_code == "GENERATION_ERROR"
         assert mock_sleep.call_count == 1  # slept once between attempt 1 and 2
 
     @patch("magic_llm.engine.base_chat.time.sleep")
@@ -428,21 +428,22 @@ class TestAsyncStreamGenerateSuccess:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestSyncStreamGenerateRetry:
-    """sync_intercept_stream_generate — retry on failure, exhaustion yields error chunk + raises."""
+    """sync_intercept_stream_generate — retry on failure, exhaustion raises."""
 
     @patch("magic_llm.engine.base_chat.time.sleep")
-    def test_exhaustion_yields_error_chunk_then_raises(self, mock_sleep):
+    def test_exhaustion_raises(self, mock_sleep):
         def failing_gen(s, c, **kw):
-            yield _make_chunk("partial")
             raise ConnectionError("boom")
+            yield  # pragma: no cover - makes this a generator
 
         wrapped = BaseChat.sync_intercept_stream_generate(failing_gen)
-        instance = _ConcreteChat(retries=1)
+        instance = _ConcreteChat(retries=2)
 
         with pytest.raises(ChatException) as exc_info:
             list(wrapped(instance, _make_chat()))
 
-        assert "Stream generation failed after 1 attempts" in str(exc_info.value.message)
+        assert "Stream generation failed after 2 attempts" in str(exc_info.value.message)
+        assert exc_info.value.error_code == "STREAM_GENERATION_ERROR"
 
     @patch("magic_llm.engine.base_chat.time.sleep")
     def test_callback_notified_on_stream_failure(self, mock_sleep):
@@ -466,22 +467,194 @@ class TestSyncStreamGenerateRetry:
 
 
 class TestAsyncStreamGenerateRetry:
-    """async_intercept_stream_generate — retry on failure, exhaustion yields error chunk + raises."""
+    """async_intercept_stream_generate — retry on failure; exhaustion raises and yields nothing."""
 
     @pytest.mark.asyncio
     @patch("magic_llm.engine.base_chat.asyncio.sleep", new_callable=AsyncMock)
-    async def test_exhaustion_yields_error_chunk_then_raises(self, mock_sleep):
+    async def test_exhaustion_raises_without_an_error_chunk(self, mock_sleep):
         async def failing_gen(s, c, **kw):
-            yield _make_chunk("partial")
             raise ConnectionError("boom")
+            yield  # pragma: no cover - makes this an async generator
 
         wrapped = BaseChat.async_intercept_stream_generate(failing_gen)
-        instance = _ConcreteChat(retries=1)
+        instance = _ConcreteChat(retries=2)
+        received = []
 
         with pytest.raises(ChatException) as exc_info:
-            _ = [ch async for ch in wrapped(instance, _make_chat())]
+            async for chunk in wrapped(instance, _make_chat()):
+                received.append(chunk)
 
-        assert "Stream generation failed after 1 attempts" in str(exc_info.value.message)
+        assert "Stream generation failed after 2 attempts" in str(exc_info.value.message)
+        assert exc_info.value.error_code == "STREAM_GENERATION_ERROR"
+        assert isinstance(exc_info.value.__cause__, ConnectionError)
+        assert received == []
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Stream decorators: a failure after the caller already received output
+# ═══════════════════════════════════════════════════════════════════════════
+
+class _ScriptedProvider(BaseChat):
+    """An engine whose successive provider calls follow a script.
+
+    Each script entry is one provider call: a list of text chunks to emit,
+    where an exception instance in the list is raised at that point.
+    """
+
+    def __init__(self, script, **kwargs):
+        super().__init__(model="scripted", **kwargs)
+        self.retry_config.delay = 0
+        self.script = list(script)
+        self.calls = 0
+
+    def _steps(self):
+        steps = self.script[self.calls]
+        self.calls += 1
+        return steps
+
+    def generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
+        raise NotImplementedError
+
+    async def async_generate(self, chat: ModelChat, **kwargs) -> ModelChatResponse:
+        raise NotImplementedError
+
+    @BaseChat.sync_intercept_stream_generate
+    def stream_generate(self, chat: ModelChat, **kwargs):
+        for step in self._steps():
+            if isinstance(step, Exception):
+                raise step
+            yield _make_chunk(step)
+
+    @BaseChat.async_intercept_stream_generate
+    async def async_stream_generate(self, chat: ModelChat, **kwargs):
+        for step in self._steps():
+            if isinstance(step, Exception):
+                raise step
+            yield _make_chunk(step)
+
+
+def _read_sync(stream):
+    text, chunks, error = "", [], None
+    try:
+        for chunk in stream:
+            chunks.append(chunk)
+            text += chunk.choices[0].delta.content or ""
+    except ChatException as exc:
+        error = exc
+    return text, chunks, error
+
+
+async def _read_async(stream):
+    text, chunks, error = "", [], None
+    try:
+        async for chunk in stream:
+            chunks.append(chunk)
+            text += chunk.choices[0].delta.content or ""
+    except ChatException as exc:
+        error = exc
+    return text, chunks, error
+
+
+HOLA_THEN_RESET = [["Hola ", ConnectionError("connection reset")], ["Hola ", "mundo"]]
+
+
+class TestStreamFailureAfterOutput:
+    """Text the caller already received is never sent again."""
+
+    @pytest.mark.asyncio
+    async def test_async_stream_does_not_repeat_emitted_text(self):
+        seen = []
+
+        async def callback(chat, content, usage, model, meta):
+            seen.append((content, meta.status))
+
+        provider = _ScriptedProvider(HOLA_THEN_RESET, retries=3, callback=callback)
+
+        text, chunks, error = await _read_async(provider.async_stream_generate(_make_chat()))
+
+        assert text == "Hola "
+        assert provider.calls == 1
+        assert error is not None and error.error_code == "PROVIDER_STREAM_INTERRUPTED"
+        assert isinstance(error.__cause__, ConnectionError)
+        # Only the provider's own chunk: the failure is raised, never a chunk.
+        assert [chunk.choices[0].delta.content for chunk in chunks] == ["Hola "]
+        assert [status.startswith("ERROR") for _, status in seen] == [True]
+        assert seen[0][0] == "Hola "
+
+    def test_sync_stream_does_not_repeat_emitted_text(self):
+        provider = _ScriptedProvider(HOLA_THEN_RESET, retries=3)
+
+        text, _, error = _read_sync(provider.stream_generate(_make_chat()))
+
+        assert text == "Hola "
+        assert provider.calls == 1
+        assert error is not None and error.error_code == "PROVIDER_STREAM_INTERRUPTED"
+        assert isinstance(error.__cause__, ConnectionError)
+
+    @pytest.mark.asyncio
+    async def test_async_fallback_does_not_continue_an_emitted_response(self):
+        backup = _ScriptedProvider([["Hello world"]])
+        provider = _ScriptedProvider([["Hola ", ConnectionError("reset")]], retries=1,
+                                     fallback=MagicMock(llm=backup))
+
+        text, _, error = await _read_async(provider.async_stream_generate(_make_chat()))
+
+        assert text == "Hola "
+        assert backup.calls == 0
+        assert error is not None and error.error_code == "PROVIDER_STREAM_INTERRUPTED"
+
+    def test_sync_fallback_does_not_continue_an_emitted_response(self):
+        backup = _ScriptedProvider([["Hello world"]])
+        provider = _ScriptedProvider([["Hola ", ConnectionError("reset")]], retries=1,
+                                     fallback=MagicMock(llm=backup))
+
+        text, _, error = _read_sync(provider.stream_generate(_make_chat()))
+
+        assert text == "Hola "
+        assert backup.calls == 0
+        assert error is not None and error.error_code == "PROVIDER_STREAM_INTERRUPTED"
+
+    @pytest.mark.asyncio
+    async def test_async_failure_before_any_output_is_still_retried(self):
+        provider = _ScriptedProvider([[ConnectionError("refused")], ["Hola ", "mundo"]], retries=3)
+
+        text, _, error = await _read_async(provider.async_stream_generate(_make_chat()))
+
+        assert error is None
+        assert text == "Hola mundo"
+        assert provider.calls == 2
+
+    def test_sync_failure_before_any_output_is_still_retried(self):
+        provider = _ScriptedProvider([[ConnectionError("refused")], ["Hola ", "mundo"]], retries=3)
+
+        text, _, error = _read_sync(provider.stream_generate(_make_chat()))
+
+        assert error is None
+        assert text == "Hola mundo"
+        assert provider.calls == 2
+
+    @pytest.mark.asyncio
+    async def test_async_failure_after_an_empty_chunk_is_still_retried(self):
+        # A role-only chunk carries no response data, so a retry cannot repeat any.
+        provider = _ScriptedProvider([["", ConnectionError("reset")], ["Hola ", "mundo"]], retries=3)
+
+        text, _, error = await _read_async(provider.async_stream_generate(_make_chat()))
+
+        assert error is None
+        assert text == "Hola mundo"
+        assert provider.calls == 2
+
+    @pytest.mark.asyncio
+    async def test_async_fallback_still_answers_when_nothing_was_emitted(self):
+        backup = _ScriptedProvider([["Hello world"]])
+        provider = _ScriptedProvider([[ConnectionError("refused")]], retries=1,
+                                     fallback=MagicMock(llm=backup))
+
+        text, _, error = await _read_async(provider.async_stream_generate(_make_chat()))
+
+        assert error is None
+        assert text == "Hello world"
+        assert backup.calls == 1
 
 
 # ═══════════════════════════════════════════════════════════════════════════

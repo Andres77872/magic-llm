@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from typing import Iterator, AsyncIterator, Callable, Awaitable, Optional, Union, List, Any, Dict, Tuple, TYPE_CHECKING, TypeVar
 
 from magic_llm.engine.attempt_control import (
-    ProviderAttemptControl, controlled_generate, controlled_stream, reject_sync_control, is_permanent_provider_error,
-    prepare_provider_attempt, skips_retries,
+    ProviderAttemptControl, ProviderStreamInterrupted, controlled_generate, controlled_stream, has_semantic_output,
+    reject_sync_control, is_permanent_provider_error, prepare_provider_attempt, skips_retries,
 )
 from magic_llm.engine._usage_factory import attach_attempt_metadata, usage_attempt_dict, usage_has_tokens
-from magic_llm.exception.ChatException import ChatException, RequestValidationError
+from magic_llm.exception.ChatException import ChatException, ProviderGenerationError, RequestValidationError
 from magic_llm.model import ModelChat, ModelChatResponse
 from magic_llm.model.ModelAudio import AudioSpeechRequest, AudioTranscriptionsRequest
 from magic_llm.util.http import HttpError
@@ -296,6 +296,8 @@ class BaseChat(abc.ABC):
 
             for attempt in range(self.retry_config.attempts):
                 attempt_chat, options, _ = prepare_provider_attempt(self, chat, kwargs)
+                # Whether the caller already holds part of this attempt's response.
+                emitted = False
                 try:
                     metrics.start_time = time.time()
                     first_token_received = False
@@ -326,6 +328,7 @@ class BaseChat(abc.ABC):
                             ) or reported_usage
                         if content := item.choices[0].delta.content:
                             response_content += content
+                        emitted = emitted or has_semantic_output(item)
                         yield item
 
                     if first_token_received and current_item:
@@ -374,6 +377,10 @@ class BaseChat(abc.ABC):
                                                      TPS=0,
                                                      status='ERROR: ' + er))
 
+                    if emitted:
+                        # Output the caller already received cannot be taken back: a
+                        # retry or a fallback would start a second response after it.
+                        raise ProviderStreamInterrupted(er) from e
                     if attempt == self.retry_config.attempts - 1 or skips_retries(e):
                         fallback = self._handle_fallback(is_async=True)
                         if fallback:
@@ -387,28 +394,14 @@ class BaseChat(abc.ABC):
                                     i.usage = attach_attempt_metadata(i.usage, attempt_usages + [fallback_attempt])
                                 yield i
                             return
-                        else:
-                            yield ChatCompletionModel(**{
-                                'model': self.model or 'unknown',
-                                'id': 'id',
-                                'usage': attach_attempt_metadata(usage, attempt_usages) or UsageModel(),
-                                'choices': [
-                                    {
-                                        'delta': {
-                                            'content': '',
-                                            'role': None
-                                        },
-                                        'finish_reason': f'error: {er}',
-                                        'index': 0
-                                    }
-                                ]
-                            })
-                            raise ChatException(
-                                message=f"Stream generation failed after {attempt + 1} attempts: {er}",
-                                error_code='STREAM_GENERATION_ERROR',
-                            )
-                    else:
-                        await asyncio.sleep(self.retry_config.delay)
+                        # Raised, never yielded as a chunk: every finish_reason a
+                        # stream carries is one of the standard set.
+                        raise ProviderGenerationError(
+                            f"Stream generation failed after {attempt + 1} attempts: {er}",
+                            error_code='STREAM_GENERATION_ERROR', attempts=attempt + 1,
+                            usage=usage,
+                        ) from e
+                    await asyncio.sleep(self.retry_config.delay)
 
         wrapper._provider_attempt_control_version = 1
         wrapper._provider_attempt_raw = func
@@ -430,6 +423,8 @@ class BaseChat(abc.ABC):
             attempt_usages: list[dict[str, Any]] = []
 
             for attempt in range(self.retry_config.attempts):
+                # Whether the caller already holds part of this attempt's response.
+                emitted = False
                 try:
                     metrics.start_time = time.time()
                     first_token_received = False
@@ -460,6 +455,7 @@ class BaseChat(abc.ABC):
                             ) or reported_usage
                         if content := item.choices[0].delta.content:
                             response_content += content
+                        emitted = emitted or has_semantic_output(item)
                         yield item
 
                     if first_token_received and current_item:
@@ -508,6 +504,10 @@ class BaseChat(abc.ABC):
                                                     TPS=0,
                                                     status='ERROR: ' + er))
 
+                    if emitted:
+                        # Output the caller already received cannot be taken back: a
+                        # retry or a fallback would start a second response after it.
+                        raise ProviderStreamInterrupted(er) from e
                     if attempt == self.retry_config.attempts - 1 or skips_retries(e):
                         fallback = self._handle_fallback(is_async=False)
                         if fallback:
@@ -522,10 +522,11 @@ class BaseChat(abc.ABC):
                                 yield i
                             return
                         else:
-                            raise ChatException(
-                                message=f"Stream generation failed after {attempt + 1} attempts: {er}",
-                                error_code='STREAM_GENERATION_ERROR',
-                            )
+                            raise ProviderGenerationError(
+                                f"Stream generation failed after {attempt + 1} attempts: {er}",
+                                error_code='STREAM_GENERATION_ERROR', attempts=attempt + 1,
+                                usage=usage,
+                            ) from e
                     else:
                         time.sleep(self.retry_config.delay)
 
@@ -573,10 +574,10 @@ class BaseChat(abc.ABC):
                         if self.fallback:
                             return await self.fallback.llm.async_generate(chat, **kwargs)
                         else:
-                            raise ChatException(
-                                message=f"Generation failed after {attempt + 1} attempts: {er}",
-                                error_code='STREAM_GENERATION_ERROR',
-                            )
+                            raise ProviderGenerationError(
+                                f"Generation failed after {attempt + 1} attempts: {er}",
+                                error_code='GENERATION_ERROR', attempts=attempt + 1,
+                            ) from e
                     await asyncio.sleep(self.retry_config.delay)
             return None
 
@@ -628,10 +629,10 @@ class BaseChat(abc.ABC):
                         if self.fallback:
                             return self.fallback.llm.generate(chat, **kwargs)
                         else:
-                            raise ChatException(
-                                message=f"Generation failed after {attempt + 1} attempts: {er}",
-                                error_code='STREAM_GENERATION_ERROR',
-                            )
+                            raise ProviderGenerationError(
+                                f"Generation failed after {attempt + 1} attempts: {er}",
+                                error_code='GENERATION_ERROR', attempts=attempt + 1,
+                            ) from e
                     time.sleep(self.retry_config.delay)
             return None
 

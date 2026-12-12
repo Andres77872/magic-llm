@@ -10,6 +10,7 @@ from typing import Any, Generator, AsyncGenerator, Optional, TypeVar, Literal
 
 import aiohttp
 import requests
+import urllib3
 from requests import RequestException
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,26 @@ class HttpError(Exception):
         if response_content is not None:
             message = MESSAGES[self.code] + (f' (HTTP {status_code})' if status_code is not None else '')
         super().__init__(message)
+
+    @property
+    def failure(self):
+        """This failure as a ``ProviderFailure``, like ``ChatException.failure``."""
+        from magic_llm.util.provider_errors import provider_failure
+        return provider_failure(self)
+
+
+def _requests_timed_out(error: RequestException) -> Optional[str]:
+    """``'timeout'`` when a ``requests`` failure is a connect or read timeout.
+
+    ``requests`` raises ``Timeout`` (``ConnectTimeout``, ``ReadTimeout``) for
+    a request, but a read timeout while a streamed body is read arrives as a
+    ``ConnectionError`` wrapping urllib3's ``ReadTimeoutError``.
+    """
+    if isinstance(error, requests.exceptions.Timeout):
+        return 'timeout'
+    if any(isinstance(arg, urllib3.exceptions.TimeoutError) for arg in error.args):
+        return 'timeout'
+    return None
 
 
 def disable_automatic_retries(session):
@@ -383,7 +404,9 @@ class HttpClient:
                                 getattr(e.response, 'status_code', None),
                                 getattr(e.response, 'content', None)) from None
             logger.error("Provider HTTP transport failed")
-            raise HttpError(f"Provider HTTP transport failed ({type(e).__name__})") from None
+            # A connect or read timeout is PROVIDER_TIMEOUT, not PROVIDER_UNAVAILABLE.
+            raise HttpError(f"Provider HTTP transport failed ({type(e).__name__})",
+                            error_type=_requests_timed_out(e)) from None
 
     def post_json(self, url: str, **kwargs) -> Any:
         """
@@ -485,7 +508,8 @@ class HttpClient:
                                 getattr(e.response, 'status_code', None),
                                 getattr(e.response, 'content', None)) from None
             logger.error("Provider streaming transport failed")
-            raise HttpError(f"Provider streaming transport failed ({type(e).__name__})") from None
+            raise HttpError(f"Provider streaming transport failed ({type(e).__name__})",
+                            error_type=_requests_timed_out(e)) from None
 
     def stream_request_bytes(
         self,
@@ -530,4 +554,5 @@ class HttpClient:
                                 getattr(e.response, 'status_code', None),
                                 getattr(e.response, 'content', None)) from None
             logger.error("Provider streaming transport failed")
-            raise HttpError(f"Provider streaming transport failed ({type(e).__name__})") from None
+            raise HttpError(f"Provider streaming transport failed ({type(e).__name__})",
+                            error_type=_requests_timed_out(e)) from None
