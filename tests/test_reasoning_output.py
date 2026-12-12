@@ -482,7 +482,7 @@ async def test_reasoning_config_without_a_provider_knob_fails_before_any_request
         assert wire.requests == []
 
 
-async def test_execution_profile_effort_replaces_reasoning_config(monkeypatch):
+async def test_execution_profile_effort_replaces_reasoning_config(monkeypatch, offline_token_estimator):
     limits = PrivateRequestLimits(model='approved-model', max_input_tokens=1024, max_output_tokens=64,
                                   max_messages=10, timeout_seconds=12, reasoning_effort='low')
     calls = []
