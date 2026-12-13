@@ -12,6 +12,7 @@ from magic_llm.model.discovery import NormalizedDiscoveredModel
 from magic_llm.output_controls import ReasoningConfig, StructuredOutput, validate_structured_output
 
 if TYPE_CHECKING:
+    from magic_llm.agent.async_agent_loop import ToolPolicy
     from magic_llm.engine.attempt_control import ProviderAttemptControl
     from magic_llm.agent.control import AgentLoopControl, AgentLoopCheckpoint
     from magic_llm.model.ModelChatResponse import ModelChatResponse
@@ -514,6 +515,7 @@ class MagicLLM(MagicLlmBase):
         prompt_fragment: str | Callable[..., str] | None = None,
         initial_chat: Optional["ModelChat"] = None,
         tool_executor_options: Optional[Dict[str, Any]] = None,
+        tool_policy: Optional["ToolPolicy"] = None,
         request_guard: Optional[Callable[..., Any]] = None,
         tool_result_observer: Optional[Callable[..., Any]] = None,
         provider_attempt_control: Optional["ProviderAttemptControl"] = None,
@@ -597,6 +599,7 @@ class MagicLLM(MagicLlmBase):
             tool_executor=executor,
             prompt_fragment=prompt_fragment,
             tool_executor_options=tool_executor_options,
+            tool_policy=tool_policy,
             request_guard=request_guard,
             tool_result_observer=tool_result_observer,
             provider_attempt_control=provider_attempt_control,
@@ -630,6 +633,7 @@ class MagicLLM(MagicLlmBase):
         prompt_fragment: str | Callable[..., str] | None = None,
         initial_chat: Optional["ModelChat"] = None,
         tool_executor_options: Optional[Dict[str, Any]] = None,
+        tool_policy: Optional["ToolPolicy"] = None,
         request_guard: Optional[Callable[..., Any]] = None,
         tool_result_observer: Optional[Callable[..., Any]] = None,
         provider_attempt_control: Optional["ProviderAttemptControl"] = None,
@@ -701,6 +705,7 @@ class MagicLLM(MagicLlmBase):
             tool_executor=executor,
             prompt_fragment=prompt_fragment,
             tool_executor_options=tool_executor_options,
+            tool_policy=tool_policy,
             request_guard=request_guard,
             tool_result_observer=tool_result_observer,
             provider_attempt_control=provider_attempt_control,

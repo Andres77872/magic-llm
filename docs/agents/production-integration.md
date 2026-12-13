@@ -8,6 +8,27 @@ ordinary tool registrations, todo state, and deduplication caches are run-local.
 If you supply `task_executor=` or construct loops directly, create a fresh executor
 or call `executor.fork()` for each run.
 
+## Per-round tool selection
+
+`run_agent_async`, `run_agent_stream_async` and `AsyncAgentLoop` accept an
+optional `tool_policy` implementing [ToolPolicy](../../magic_llm/agent/async_agent_loop.py).
+Use a separate instance for each run. The policy has three responsibilities.
+
+- Set `identity` to a stable public string describing the policy. It contributes
+  to the checkpoint digest alongside the original catalog and tool choice.
+  Keep credentials out of that identity.
+- Implement `async select(iteration, names)`. The zero-based iteration and
+  complete set of distinct names yield a nonempty `frozenset` of allowed
+  names. The provider and request guard receive the selected schemas in
+  catalog order. Selection runs again before consuming a retained response.
+- Implement `check_batch(calls)` for the ordered tuple of `(id, name)` pairs.
+  Raise `AgentControlError` to refuse a batch before any tool runs. The loop
+  already rejects names outside the selection and invalid arguments.
+
+The host supplies the implementations and verifies live authorization at
+execution time. Omitting `tool_policy` preserves the original catalog and
+checkpoint digest.
+
 ## Tool execution and cancellation
 
 **Tool output size.** Every tool result goes back to the model as a message, so

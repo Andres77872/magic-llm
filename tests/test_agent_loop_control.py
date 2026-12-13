@@ -539,3 +539,77 @@ def test_an_undeclared_transport_cannot_run_a_controlled_loop():
 
     with pytest.raises(ProviderAttemptControlError):
         require_attempt_capability(Router(Provider([])).async_stream_generate)
+
+
+class InventoryPolicy:
+    identity = 'stock'
+
+    def __init__(self, selections):
+        self.selections = selections
+        self.calls = []
+
+    async def select(self, iteration, names):
+        assert names == {'find', 'count'}
+        return frozenset(self.selections[iteration])
+
+    def check_batch(self, calls):
+        self.calls.extend(calls)
+
+
+def inventory_options(policy, seen):
+    return dict(tool_policy=policy,
+        tools=[{'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}
+               for name in ('find', 'count')],
+        tool_functions={'find': lambda: seen.append('find') or 'S1',
+                        'count': lambda: seen.append('count') or '12'})
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_tool_policy_preserves_manifest_and_checks_all_calls_before_dispatch(stream):
+    seen = []
+    policy = InventoryPolicy([['find'], ['count']])
+    provider = Provider([answer('', [tool('a', 'find')]), answer('12')])
+    control = Control()
+    await execute(loop_for(provider, control, **inventory_options(policy, seen)), stream, user_input='stock?')
+    assert len({item.tool_manifest_digest for _, item in control.saved}) == 1
+    assert seen == ['find'] and policy.calls == [('a', 'find')]
+    assert [[t['function']['name'] for t in options['tools']] for _, options in provider.requests] == [
+        ['find'], ['count']]
+    assert all('tool_policy' not in options for _, options in provider.requests)
+    provider = Provider([answer('', [tool('a', 'find'), tool('b', 'count')])])
+    with pytest.raises(AgentControlError, match='outside'):
+        await execute(loop_for(provider, **inventory_options(policy, seen)), stream, user_input='both?')
+    assert seen == ['find']
+
+
+@pytest.mark.parametrize('invalid', [[], ['other'], ['find', 'other']])
+async def test_tool_policy_refuses_an_unknown_or_empty_selection_before_provider(invalid):
+    provider = Provider([])
+    with pytest.raises(AgentControlError, match='selection'):
+        await loop_for(provider, **inventory_options(InventoryPolicy([invalid]), [])).run('stock?')
+    assert not provider.requests
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_tool_policy_continuation_keeps_the_original_catalog_and_reselects_before_dispatch(stream):
+    seen = []
+    first = loop_for(Provider([answer(calls=[tool('a', 'find')]), answer('found')]),
+                     **inventory_options(InventoryPolicy([['find'], ['count']]), seen))
+    await execute(first, stream, user_input='stock?')
+    checkpoint = AgentLoopCheckpoint.model_validate_json(first.checkpoint.model_dump_json())
+    assert seen == ['find']
+    for change in ('removed', 'substituted'):
+        options = inventory_options(InventoryPolicy([]), seen)
+        if change == 'removed':
+            del options['tool_policy']
+        else:
+            options['tool_policy'].identity = 'another-shop'
+        provider = Provider([])
+        with pytest.raises(AgentControlError, match='configuration changed'):
+            await execute(loop_for(provider, **options), stream, continuation=checkpoint)
+        assert not provider.requests
+    policy = InventoryPolicy([[], [], ['count'], ['find']])
+    provider = Provider([answer(calls=[tool('b', 'count')]), answer('12')])
+    await execute(loop_for(provider, **inventory_options(policy, seen)), stream, continuation=checkpoint)
+    assert [options['tools'][0]['function']['name'] for _, options in provider.requests] == ['count', 'find']
+    assert seen == ['find', 'count']

@@ -26,7 +26,7 @@ try:
     from asyncio import timeout as async_timeout
 except ImportError:  # Python 3.10
     from async_timeout import timeout as async_timeout
-from typing import Any, AsyncIterator, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional, Protocol
 
 from magic_llm.agent import config as agent_config
 from magic_llm.agent._loop_shared import (
@@ -79,6 +79,20 @@ from magic_llm.model.ModelChatStream import (
 logger = logging.getLogger(__name__)
 
 
+class ToolPolicy(Protocol):
+    """A mandatory run-local selector. Only its stable, public identity is checkpointed."""
+
+    identity: str
+
+    async def select(self, iteration: int, names: frozenset[str]) -> frozenset[str]:
+        """Return the allowed subset before this zero-based provider iteration."""
+        ...
+
+    def check_batch(self, calls: tuple[tuple[str, str], ...]) -> None:
+        """Check (id, name) pairs before any call in this batch can run."""
+        ...
+
+
 class AsyncAgentLoop:
     """Asynchronous ReAct-style agent loop.
 
@@ -124,6 +138,7 @@ class AsyncAgentLoop:
         prompt_fragment: str | Callable[..., str] | None = None,
         builtin_todo_tools: Optional[bool] = None,
         tool_executor_options: Optional[dict[str, Any]] = None,
+        tool_policy: ToolPolicy | None = None,
         request_guard: Optional[Callable[..., Any]] = None,
         tool_result_observer: Optional[Callable[..., Any]] = None,
         provider_attempt_control: ProviderAttemptControl | None = None,
@@ -139,6 +154,7 @@ class AsyncAgentLoop:
         self._absolute_deadline = None
         self._client = client
         self._prompt_fragment = prompt_fragment
+        self._tool_policy = tool_policy
         self._request_guard = request_guard
         self._tool_result_observer = tool_result_observer
         self._provider_attempt_control = provider_attempt_control
@@ -281,7 +297,8 @@ class AsyncAgentLoop:
     def _manifest_digest(self):
         from magic_llm.engine.tooling import normalize_openai_tools
         return hashlib.sha256(json.dumps(
-            {'tools': normalize_openai_tools(self._tools), 'tool_choice': self._tool_choice},
+            {'tools': normalize_openai_tools(self._tools), 'tool_choice': self._tool_choice,
+             **({'tool_policy': self._tool_policy.identity} if self._tool_policy is not None else {})},
             sort_keys=True, ensure_ascii=False, allow_nan=False,
             separators=(',', ':')).encode('utf-8')).hexdigest()
 
@@ -331,7 +348,28 @@ class AsyncAgentLoop:
             return [AsyncAgentLoop._response_json(item) for item in value]
         return value
 
-    async def _native_response(self, chat, tool_choice):
+    async def _selected_tools(self):
+        """Keep the checkpoint catalog immutable, including during response replay."""
+        if self._tool_policy is None:
+            return self._tools, None
+        from magic_llm.engine.tooling import normalize_openai_tools
+        names = [item['name'] for item in normalize_openai_tools(self._tools)]
+        catalog = frozenset(names)
+        if len(catalog) != len(self._tools):
+            raise AgentControlError('Tool policy requires distinct named tools', 'TOOL_POLICY_INVALID')
+        selected = await self._await_with_budget(self._tool_policy.select(self._state.step, catalog))
+        if not isinstance(selected, frozenset) or not selected or not selected <= catalog:
+            raise AgentControlError('Tool policy rejected the selection', 'TOOL_POLICY_INVALID')
+        return [tool for name, tool in zip(names, self._tools) if name in selected], selected
+
+    def _check_selected_calls(self, calls, selected):
+        if self._tool_policy is None or not calls:
+            return
+        if any(call.name not in selected or call.arguments_error for call in calls):
+            raise AgentControlError('Call outside the active tool contract', 'TOOL_CALL_NOT_ALLOWED')
+        self._tool_policy.check_batch(tuple((call.id, call.name) for call in calls))
+
+    async def _native_response(self, chat, tool_choice, tools):
         save = getattr(self._control, 'response_ready', None)
         restore = getattr(self._control, 'restore_response', None)
         before = self._control_snapshot(chat) if callable(save) else None
@@ -342,13 +380,13 @@ class AsyncAgentLoop:
             response = ModelChatResponse.model_validate(retained['response'])
         else:
             response = await self._await_with_budget(self._client.llm.async_generate(
-                chat, tools=self._tools, tool_choice=tool_choice,
+                chat, tools=tools, tool_choice=tool_choice,
                 **self._generate_kwargs, **self._attempt_options(self._client.llm.async_generate)))
         if callable(save):
             await save(before, {'kind': 'response', 'response': self._response_json(response)})
         return response
 
-    async def _native_stream(self, chat, tool_choice):
+    async def _native_stream(self, chat, tool_choice, tools):
         save = getattr(self._control, 'response_ready', None)
         restore = getattr(self._control, 'restore_response', None)
         before = self._control_snapshot(chat) if callable(save) else None
@@ -362,7 +400,7 @@ class AsyncAgentLoop:
         chunks = [] if callable(save) else None
         chunk_bytes = 2
         source = self._stream_with_budget(self._client.llm.async_stream_generate(
-            chat, tools=self._tools, tool_choice=tool_choice,
+            chat, tools=tools, tool_choice=tool_choice,
             **self._generate_kwargs, **self._attempt_options(self._client.llm.async_stream_generate)))
         try:
             async for chunk in source:
@@ -665,13 +703,14 @@ class AsyncAgentLoop:
                             )
 
                     # Step 2: LLM_CALL (async) — pass raw tools to engine/core tooling.
+                    tools, selected = await self._selected_tools()
                     call_chat, call_choice, final_call = final_answer_inputs(
-                        chat, self._state, self._budget, self._tools, self._tool_choice)
+                        chat, self._state, self._budget, tools, self._tool_choice)
                     validate_agent_request(self._request_guard, chat=call_chat,
-                        tools=self._tools, tool_choice=call_choice,
+                        tools=tools, tool_choice=call_choice,
                         provider=self._provider, client=self._client,
                         generation_options=self._generate_kwargs)
-                    response = await self._native_response(call_chat, call_choice)
+                    response = await self._native_response(call_chat, call_choice, tools)
 
                     # Update token counts from response usage
                     if response.usage is not None:
@@ -712,6 +751,7 @@ class AsyncAgentLoop:
                         tool_calls = final_answer_tool_calls(
                             tool_calls, response.content, self._state, self._budget, self._hooks)
                     _reserve_tool_call_ids(tool_calls, seen_tool_call_ids)
+                    self._check_selected_calls(tool_calls, selected)
 
                     # Step 6: RECORD_CONTENT — INVARIANT: suppress when tool_calls present
                     content = response.content
@@ -938,13 +978,14 @@ class AsyncAgentLoop:
                     summary = StreamIterationSummary()
                     last_chunk: Optional[ChatCompletionModel] = None
 
+                    tools, selected = await self._selected_tools()
                     call_chat, call_choice, final_call = final_answer_inputs(
-                        chat, self._state, self._budget, self._tools, self._tool_choice)
+                        chat, self._state, self._budget, tools, self._tool_choice)
                     validate_agent_request(self._request_guard, chat=call_chat,
-                        tools=self._tools, tool_choice=call_choice,
+                        tools=tools, tool_choice=call_choice,
                         provider=self._provider, client=self._client,
                         generation_options=self._generate_kwargs)
-                    source = self._native_stream(call_chat, call_choice)
+                    source = self._native_stream(call_chat, call_choice, tools)
                     try:
                         async for chunk in source:
                             before_input = getattr(summary.usage, "prompt_tokens", 0) or 0
@@ -1017,6 +1058,7 @@ class AsyncAgentLoop:
                             tool_calls = final_answer_tool_calls(
                                 tool_calls, summary.content, self._state, self._budget, self._hooks)
                         _reserve_tool_call_ids(tool_calls, seen_tool_call_ids)
+                        self._check_selected_calls(tool_calls, selected)
 
                         # Record content — runs for EVERY iteration (including final no-tool answer)
                         if not tool_calls and (summary.content or self._control is not None):
