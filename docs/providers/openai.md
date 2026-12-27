@@ -52,7 +52,7 @@ For hosts without a dedicated adapter, `async_audio_speech()` posts the request 
 
 ## OpenRouter
 
-**Forced tool choice on Claude models.** OpenRouter passes `tool_choice: "required"` and a named function through to Anthropic. Claude Opus 5.5, Sonnet 5.5, Fable 5.1, Fable 5.2, Mythos 5.1, and Mythos 5.2 reject both with a 400, and OpenRouter's advice is to send `auto` ([Claude 5.5 migration guide](https://openrouter.ai/docs/cookbook/evaluate-and-optimize/model-migrations/claude-5-5), checked 2026-12-11). For these models, for example `anthropic/claude-sonnet-5.5`, Magic LLM sends `tool_choice: "auto"` and reports the change the same way as on the [Anthropic engine](anthropic.md#forced-tool-choice), with the values in Chat Completions form:
+**Forced tool choice on Claude models.** OpenRouter rejects `tool_choice: "required"` and named functions for [Sonnet 5.6](https://openrouter.ai/api/v1/models/anthropic/claude-sonnet-5.6/endpoints) and [Opus 5.6](https://openrouter.ai/api/v1/models/anthropic/claude-opus-5.6/endpoints). The adapter applies the [Anthropic family policy](anthropic.md#forced-tool-choice) before dispatch, keeping the selected model and tool schemas. With `anthropic/claude-sonnet-5.6`, for example, it sends `tool_choice: "auto"` and reports the adjustment in Chat Completions form.
 
 ```python
 {"option": "tool_choice", "requested": "required", "sent": "auto",

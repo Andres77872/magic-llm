@@ -5,7 +5,7 @@ Anthropic documents two cases where ``tool_choice`` ``{"type": "any"}`` or
 instead (https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use,
 https://platform.claude.com/docs/en/api/errors#forced-tool-use-not-supported):
 
-* Claude Opus 5.5, Sonnet 5.5, Fable 5.1 / 5.2 and Mythos 5.1 / 5.2, on every
+* Claude Opus and Sonnet 5.5 / 5.6, Fable and Mythos 5.1 / 5.2, on every
   request. OpenRouter passes the Chat Completions forms (``"required"``, a
   named function) through to the same 400
   (https://openrouter.ai/docs/cookbook/evaluate-and-optimize/model-migrations/claude-5-5).
@@ -125,6 +125,7 @@ async def test_claude_55_receives_auto_instead_of_a_forced_tool_and_the_change_i
 
 @pytest.mark.parametrize('model', [
     'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-sonnet-5-5-20260929',
+    'claude-opus-5-6', 'claude-sonnet-5-6',
     'claude-fable-5-1', 'claude-mythos-5-1', 'claude-fable-5-2', 'claude-mythos-5-2',
 ])
 def test_every_documented_model_without_forced_tool_use_is_sent_auto(model):
@@ -239,11 +240,30 @@ async def test_openrouter_claude_55_receives_auto_instead_of_a_forced_tool_and_t
     assert called_tools(result, mode) == ['get_weather']
 
 
-@pytest.mark.parametrize('model', ['anthropic/claude-sonnet-5.5', 'anthropic/claude-fable-5.2',
-                                   'anthropic/claude-mythos-5.1'])
-def test_openrouter_slugs_of_documented_models_are_sent_auto(model):
-    body = json.loads(openrouter(model).transform_request(conversation(), tools=[TOOL], tool_choice='required')[0])
+# ML-8: both 5.6 releases rejected required on OpenRouter. Exercise the real
+# request builder with the public model IDs and the dated catalog slugs.
+@pytest.mark.parametrize('model', [
+    'anthropic/claude-sonnet-5.5', 'anthropic/claude-fable-5.2', 'anthropic/claude-mythos-5.1',
+    'anthropic/claude-sonnet-5.6', 'anthropic/claude-opus-5.6',
+    'anthropic/claude-sonnet-5.6-20261221', 'anthropic/claude-opus-5.6-20261221',
+])
+@pytest.mark.parametrize('choice', ['required', NAMED])
+def test_openrouter_slugs_of_documented_models_are_sent_auto(model, choice):
+    from magic_llm.engine.request_adjustments import collect_request_adjustments
+
+    with collect_request_adjustments() as changes:
+        raw, _ = openrouter(model).transform_request(conversation(), tools=[TOOL], tool_choice=choice, stream=True)
+    body = json.loads(raw)
+    assert body['model'] == model
+    assert body['tools'] == [TOOL]
     assert body['tool_choice'] == 'auto'
+    assert [change.to_dict() for change in changes] == [adjustment(choice, 'auto')]
+
+
+@pytest.mark.parametrize('model', ['anthropic/claude-sonnet-5-20260630', 'anthropic/claude-opus-5-20260723'])
+def test_openrouter_release_date_does_not_change_the_version_of_a_model_supporting_forced_tools(model):
+    raw, _ = openrouter(model).transform_request(conversation(), tools=[TOOL], tool_choice='required')
+    assert json.loads(raw)['tool_choice'] == 'required'
 
 
 @pytest.mark.parametrize('model', ['anthropic/claude-haiku-5.5', 'anthropic/claude-sonnet-5', 'openai/gpt-6-luna'])
@@ -256,8 +276,9 @@ async def test_openrouter_models_that_accept_forced_tool_use_keep_it(mode, model
     assert adjustments_of(result, mode) is None
 
 
-def test_openrouter_responses_endpoint_receives_auto_too():
-    llm = openrouter('anthropic/claude-sonnet-5.5', endpoint='responses')
+@pytest.mark.parametrize('model', ['anthropic/claude-sonnet-5.5', 'anthropic/claude-sonnet-5.6', 'anthropic/claude-opus-5.6'])
+def test_openrouter_responses_endpoint_receives_auto_too(model):
+    llm = openrouter(model, endpoint='responses')
     body = json.loads(llm.transform_request(conversation(), tools=[TOOL], tool_choice=NAMED)[0])
     assert body['tool_choice'] == 'auto'
 

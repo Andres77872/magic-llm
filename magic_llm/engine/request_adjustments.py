@@ -1,8 +1,7 @@
 """Request options the library changes because the provider documents a rejection.
 
-An option is changed only where the provider documents that it rejects the
-value with an error and names the value to send instead. Each change is
-reported, never silent:
+Use the provider's documented alternative for incompatible settings. Each
+change is reported:
 
 * ``generate`` / ``async_generate``: ``response.provider_extra["request_adjustments"]``.
 * ``stream_generate`` / ``async_stream_generate``: the first chunk's
@@ -13,9 +12,9 @@ Each entry is ``{"option", "requested", "sent", "reason"}``; ``requested`` and
 ``sent`` are the provider-format values the request would have carried and
 the one it carried.
 
-Forced tool use (Anthropic, checked 2026-12-11):
+Forced tool use (Anthropic, checked 2026-12-27):
 
-* Claude Opus 5.5, Sonnet 5.5, Fable 5.1 / 5.2 and Mythos 5.1 / 5.2 reject
+* Claude Opus and Sonnet 5.5 / 5.6, Fable and Mythos 5.1 / 5.2 reject
   ``tool_choice`` ``{"type": "any"}`` and ``{"type": "tool"}`` on every
   request with a 400; ``auto`` and ``none`` are accepted, and ``auto`` (with
   strict tools or structured outputs) is what Anthropic says to use instead
@@ -50,10 +49,14 @@ MODEL_REJECTS_FORCED_TOOL_USE = 'model_rejects_forced_tool_use'
 #: Manual extended thinking (``thinking.type == "enabled"``) rejects forced tool use.
 EXTENDED_THINKING_REJECTS_FORCED_TOOL_USE = 'extended_thinking_rejects_forced_tool_use'
 
-# Model IDs as the Claude API and OpenRouter spell them, e.g. ``claude-sonnet-5-5``,
-# ``claude-sonnet-5-5-20260929``, ``anthropic/claude-sonnet-5.5``. Aliases such as
-# ``~anthropic/claude-sonnet-latest`` name no fixed model and are not matched.
-_NO_FORCED_TOOL_USE = re.compile(r'claude-(?:opus-5-5|sonnet-5-5|fable-5-[12]|mythos-5-[12])(?:-[a-z0-9-]+)?')
+# First releases to drop forced choice. Carry the safer setting forward within
+# each affected family until support is restored. Haiku still accepts it.
+_AUTO_CHOICE_FROM = {'opus': (5, 5), 'sonnet': (5, 5), 'fable': (5, 1), 'mythos': (5, 1)}
+# Both Anthropic's 5-6 and OpenRouter's 5.6. A dated snapshot of a major
+# release (e.g. sonnet-5-20260630) has no minor version.
+_CLAUDE_RELEASE = re.compile(
+    r'claude-([a-z]+)-([0-9]+)(?:[.-]([0-9]+))?(?:-[a-z0-9-]+)?'
+)
 
 
 @dataclass(frozen=True)
@@ -116,11 +119,20 @@ def annotate_chunk(chunk: Any, adjustments: list[RequestAdjustment] | None) -> A
 
 
 def rejects_forced_tool_use(model: Any) -> bool:
-    """Whether *model* is a Claude model that rejects forced tool use on every request."""
+    """Apply the forced-choice policy to versioned Claude IDs, leaving aliases alone."""
     if not isinstance(model, str):
         return False
     name = model.rsplit('/', 1)[-1].split(':', 1)[0].split('@', 1)[0].lower()
-    return _NO_FORCED_TOOL_USE.fullmatch(name.replace('.', '-')) is not None
+    release = _CLAUDE_RELEASE.fullmatch(name)
+    if not release:
+        return False
+    family, major, minor = release.groups()
+    threshold = _AUTO_CHOICE_FROM.get(family)
+    if threshold is None:
+        return False
+    if minor and len(minor) == 8:  # YYYYMMDD snapshot
+        minor = None
+    return (int(major), int(minor or 0)) >= threshold
 
 
 def _forced(choice: Any, wire: str) -> bool:

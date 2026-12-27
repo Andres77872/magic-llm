@@ -32,10 +32,12 @@ client = MagicLLM(
 
 | Case | Reason code |
 | --- | --- |
-| Claude Opus 5.5, Sonnet 5.5, Fable 5.1, Fable 5.2, Mythos 5.1, Mythos 5.2 (any model ID that starts with one of these, such as `claude-sonnet-5-5-20260929`) | `model_rejects_forced_tool_use` |
+| Claude Opus and Sonnet 5.5 and 5.6, Fable and Mythos 5.1 and 5.2 | `model_rejects_forced_tool_use` |
 | Manual extended thinking: `thinking={"type": "enabled", ...}` or `reasoning_config=ReasoningConfig(budget_tokens=...)`, on any model | `extended_thinking_rejects_forced_tool_use` |
 
-Sources: [Forced tool use not supported](https://platform.claude.com/docs/en/api/errors#forced-tool-use-not-supported), [Forcing tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use), and [Thinking with tool use](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-with-tool-use) (checked 2026-12-11). Other models, adaptive thinking, `auto` and `none` keep the value you pass. Claude Haiku 5.5, Opus 5, and Sonnet 5 accept forced tool use.
+Sources: [Forced tool use not supported](https://platform.claude.com/docs/en/api/errors#forced-tool-use-not-supported), [Forcing tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use), and [Thinking with tool use](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-with-tool-use) (checked 2026-12-27).
+
+Magic LLM carries `auto` forward from the first affected release in each family, 5.5 for Opus and Sonnet and 5.1 for Fable and Mythos. This is a compatibility policy for later versions. Revisit it if Anthropic restores forced tool use. Dates on model snapshots do not count as minor versions. Haiku 5.5, Opus 5 and Sonnet 5 accept forced choice. Explicit `auto` and `none` always pass through.
 
 The change is reported, never silent:
 
